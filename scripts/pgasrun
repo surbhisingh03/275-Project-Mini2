@@ -1,0 +1,142 @@
+#!/bin/bash
+# Launch one process per processing element.
+#
+#   scripts/pgasrun -n 4 ./build/test_core
+#   scripts/pgasrun -H hosts --ssh -- ./build/pi
+#
+# Without -H, every PE is a local process on 127.0.0.1 with its own port.
+# With -H, the hostfile lists one "host:port" per PE. --ssh runs non-local
+# lines on that host, in this same directory (the path must exist there).
+
+set -u
+
+N=0
+HF=""
+SSH=0
+KEEP_HF=0
+
+usage() {
+    echo "usage: pgasrun -n N [command...]" >&2
+    echo "       pgasrun -H hostfile [--ssh] [command...]" >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n)
+            N="$2"
+            shift 2
+            ;;
+        -H|--hostfile)
+            HF="$2"
+            KEEP_HF=1
+            shift 2
+            ;;
+        --ssh)
+            SSH=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ $# -eq 0 ]; then
+    usage
+fi
+
+TMP=""
+if [ -z "$HF" ]; then
+    if [ "$N" -lt 1 ] 2>/dev/null; then
+        echo "pgasrun: -n N is required when no hostfile is given" >&2
+        exit 2
+    fi
+    TMP=$(mktemp "${TMPDIR:-/tmp}/pgas-hosts.XXXXXX")
+    HF="$TMP"
+    BASE=$((20000 + (RANDOM % 20000)))
+    i=0
+    while [ "$i" -lt "$N" ]; do
+        echo "127.0.0.1:$((BASE + i))" >> "$HF"
+        i=$((i + 1))
+    done
+else
+    if [ ! -f "$HF" ]; then
+        echo "pgasrun: hostfile not found: $HF" >&2
+        exit 2
+    fi
+    COUNT=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%%#*}
+        line=$(printf '%s' "$line" | tr -d '[:space:]')
+        [ -z "$line" ] && continue
+        COUNT=$((COUNT + 1))
+    done < "$HF"
+    if [ "$N" -eq 0 ]; then
+        N=$COUNT
+    fi
+    if [ "$N" -ne "$COUNT" ]; then
+        echo "pgasrun: -n $N but hostfile has $COUNT PEs" >&2
+        exit 2
+    fi
+fi
+
+pids=()
+cleanup() {
+    for pid in "${pids[@]+"${pids[@]}"}"; do
+        kill "$pid" 2>/dev/null || true
+    done
+    if [ -n "$TMP" ]; then
+        rm -f "$TMP"
+    fi
+}
+trap cleanup INT TERM
+
+myname=$(hostname 2>/dev/null || echo "")
+myname_short=${myname%%.*}
+
+i=0
+while [ "$i" -lt "$N" ]; do
+    if [ "$SSH" -eq 1 ] && [ "$KEEP_HF" -eq 1 ]; then
+        entry=$(awk 'NF && $1 !~ /^#/ {gsub(/#.*/,""); gsub(/[ \t]/,""); if (length($0)) print}' "$HF" | sed -n "$((i + 1))p")
+        host=${entry%:*}
+        case "$host" in
+            127.0.0.1|localhost|"$myname"|"$myname_short")
+                PGAS_PE=$i PGAS_HOSTFILE="$HF" "$@" &
+                pids+=($!)
+                ;;
+            *)
+                qcmd=""
+                for arg in "$@"; do
+                    qcmd="$qcmd $(printf '%q' "$arg")"
+                done
+                ssh -o BatchMode=yes "$host" "cd '$PWD' && PGAS_PE=$i PGAS_HOSTFILE='$HF' $qcmd" &
+                pids+=($!)
+                ;;
+        esac
+    else
+        PGAS_PE=$i PGAS_HOSTFILE="$HF" "$@" &
+        pids+=($!)
+    fi
+    i=$((i + 1))
+done
+
+fail=0
+for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+        fail=1
+    fi
+done
+
+trap - INT TERM
+if [ -n "$TMP" ]; then
+    rm -f "$TMP"
+fi
+exit $fail

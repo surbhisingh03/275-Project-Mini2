@@ -1,0 +1,9 @@
+# One processing element per line: host:port
+# Same file on every machine. PGAS_PE is the line number, starting at 0.
+# Use real LAN addresses for a two-computer run. 127.0.0.1 only reaches
+# processes on that same machine.
+#
+# 192.168.1.20:25000
+# 192.168.1.21:25000
+127.0.0.1:25000
+127.0.0.1:25001
