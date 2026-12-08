@@ -243,15 +243,20 @@ static void test_reductions() {
     expect(err < 1e-9, "double sum value");
 }
 
-static void test_lifo_free() {
-    section("lifo free");
+static void test_free() {
+    section("free and reuse");
     void *a = pgas_malloc(128);
     void *b = pgas_malloc(256);
     expect(a && b, "two allocs");
-    expect(pgas_free(a) == PGAS_ERR_ORDER, "non-lifo free");
+    expect(pgas_free(a) == PGAS_OK, "free a");
+    void *c = pgas_malloc(100);
+    expect(c == a, "hole is reused");
     expect(pgas_free(nullptr) == PGAS_OK, "free null");
     expect(pgas_free(b) == PGAS_OK, "free b");
-    expect(pgas_free(a) == PGAS_OK, "free a");
+    expect(pgas_free(b) == PGAS_ERR_ARG, "double free");
+    expect(pgas_free(c) == PGAS_OK, "free c");
+    expect(pgas_malloc((size_t)-1) == nullptr, "huge malloc");
+    expect(pgas_last_error() == PGAS_ERR_NOMEM, "huge malloc error");
 }
 
 int main() {
@@ -269,7 +274,7 @@ int main() {
     test_atomics();
     test_broadcast();
     test_reductions();
-    test_lifo_free();
+    test_free();
     pgas_stats_t st;
     pgas_get_stats(&st);
     if (pgas_barrier_all() != PGAS_OK) fail("final barrier");

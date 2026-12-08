@@ -1,123 +1,102 @@
 # pgas
 
-A small peer-to-peer partitioned global address space. Processes on one
-machine or several share a symmetric heap. A put writes another process's
-memory directly. That process does not receive a message.
+Shared memory library for CMPE 275 Mini 2. Processes on one or more machines
+share a heap, and one process can write into another one's memory without the
+other side calling receive. The API is similar to OpenSHMEM. It only needs a
+C++17 compiler.
 
-This is an original library. The call shapes follow OpenSHMEM. The source
-is not taken from OpenMPI or Sandia OpenSHMEM. The design write-up is in
-[REPORT.md](REPORT.md).
+The design and results are in [REPORT.md](REPORT.md).
 
 ## Build
 
-```bash
-make
-make test
-make demo
-```
+    make              # build/libpgas.a, build/libpgas.so, tests and examples
+    make test
+    make test-python  # C and Python processes in one job
+    make demo
+    make bench        # writes CSV files to results/
 
-`make` produces:
+## Run on one machine
 
-- `build/libpgas.a` static library
-- `build/libpgas.so` shared library
-- `build/test_core`, `build/bench`
-- `build/pi`, `build/prodcons`
+    ./scripts/pgasrun -n 4 ./build/prodcons
 
-The only dependencies are a C++17 compiler and the POSIX socket API.
+## Run on two or more machines
 
-## Run
+1. Connect them with a cable/switch and check that `ping` works both ways.
+2. Open the port you want to use in the firewall (above 1024).
+3. Build on every machine.
+4. Put the same `hosts` file on every machine, one line per process:
 
-`scripts/pgasrun` starts one process per PE and assigns ranks from a hostfile.
+       192.168.1.20:25000
+       192.168.1.21:25000
 
-```bash
-./scripts/pgasrun -n 4 ./build/prodcons
-./scripts/pgasrun -n 4 ./build/pi
-./scripts/pgasrun -n 4 ./build/test_core
-```
+5. Start one process per line. `PGAS_PE` is the line number, starting at 0.
 
-Useful environment variables:
+       PGAS_PE=0 PGAS_HOSTFILE=hosts ./build/prodcons    # on .20
+       PGAS_PE=1 PGAS_HOSTFILE=hosts ./build/prodcons    # on .21
 
-| Variable | Meaning |
-| --- | --- |
-| `PGAS_HOSTFILE` | File of `host:port` lines, one PE per line |
-| `PGAS_PE` | This process's line number, starting at 0 |
-| `PGAS_HEAP_SIZE` | Symmetric heap size. Default `64M`. Suffixes `K`, `M`, `G` work |
-| `PGAS_COLL_TIMEOUT` | Seconds to wait in a collective. Default 15 |
-| `PGAS_DEBUG` | Set to `1` for connection logs |
+   You have 15 seconds to start all of them. With ssh keys set up and the repo
+   at the same path everywhere, this does it in one go:
 
-## Two machines
+       ./scripts/pgasrun -H hosts --ssh -- ./build/prodcons
 
-Put the same hostfile on both machines. Use LAN addresses, not `127.0.0.1`.
-Wi-Fi ad hoc is out of scope for the assignment; use a normal network.
+## Settings
 
-```text
-192.168.1.20:25000
-192.168.1.21:25000
-```
+| Variable | Default | |
+| --- | --- | --- |
+| `PGAS_HOSTFILE` | | list of `host:port` |
+| `PGAS_PE` | | which line we are |
+| `PGAS_KEY` | empty | must be the same on all PEs, pgasrun sets it |
+| `PGAS_HEAP_SIZE` | 64M | |
+| `PGAS_STARTUP_TIMEOUT` | 15 | seconds to wait for everybody to connect |
+| `PGAS_COLL_TIMEOUT` | 15 | seconds before any blocking call gives up |
+| `PGAS_HB_MS`, `PGAS_HB_MISS` | 200, 4 | a peer is dead after 4 x 200 ms of silence |
+| `PGAS_DEBUG` | 0 | 1 prints every message |
 
-The project directory has to exist at the same path on both hosts if you
-use `--ssh`. Otherwise start the binary yourself:
-
-```bash
-# machine .20
-PGAS_PE=0 PGAS_HOSTFILE=hosts ./build/prodcons
-
-# machine .21
-PGAS_PE=1 PGAS_HOSTFILE=hosts ./build/prodcons
-```
-
-Or, from a machine that can SSH to every host:
-
-```bash
-./scripts/pgasrun -H hosts --ssh -- ./build/prodcons
-```
-
-Each PE binds `INADDR_ANY` on the port in its own hostfile line, and dials
-the other lines. The lower rank is the one that connects.
-
-## Using the library
+## Example
 
 ```c
 #include "pgas.h"
 
 pgas_init();
-int *slot = pgas_malloc(sizeof(int));
-int value = 1;
-pgas_put(slot, &value, sizeof value, /*pe=*/0);
-pgas_quiet();             /* remote memory has been updated */
+int64_t *x = pgas_malloc(sizeof(int64_t));    /* all PEs call this */
+int64_t v = 42;
+pgas_put(x, &v, sizeof v, 1);                 /* x = 42 on PE 1 */
 pgas_barrier_all();
-pgas_free(slot);          /* collective, LIFO, and a barrier */
 pgas_finalize();
 ```
 
-`pgas_malloc` is collective. Every PE calls it with the same size, and
-every PE gets the same offset in its own heap. Pass that local pointer to
-put, get, and atomics. The library sends the offset, not the pointer value.
+To send data and tell the other side it's there: `pgas_put` the data,
+`pgas_fence`, then `pgas_int64_set` a flag. The other side uses
+`pgas_int64_wait_until` on the flag.
 
-Publishing a buffer and a flag:
+## Examples
 
-```c
-pgas_put(payload, local, nbytes, consumer);
-pgas_fence();
-pgas_int64_set(flag, 1, consumer);
-```
+| Program | |
+| --- | --- |
+| `prodcons` | PE 0 writes a record to everybody, nobody calls receive |
+| `counter` | shared counter, with and without atomics |
+| `kvtable` | key-value table split over the PEs |
+| `heat` | heat diffusion, for scaling |
+| `failover` | keeps going when you `kill -9` one of the PEs |
+| `pi` | reduction |
 
-The consumer spins on `pgas_int64_load(flag)` and then reads `payload`.
-It never calls get or recv. Spin on `pgas_int64_load`, not on a plain C
-load. A plain load can stay in a register forever.
+## gRPC version
 
-Collectives (`pgas_malloc`, `pgas_free` of a non-NULL pointer, barrier,
-broadcast, reductions) are called by one thread per PE, in the same order
-on every PE.
+    brew install grpc
+    make grpc         # goes to build/grpc
+    make test-grpc
 
-## Layout
+Not compiled or tested yet.
 
-```text
-include/pgas.h          C API and the memory-model comment
-src/pgas.cpp            runtime, transport, RMA, collectives
-scripts/pgasrun         process launcher
-tests/test_core.cpp     correctness, including one-sided and atomics
-tests/bench.cpp         latency, bandwidth, barrier, allreduce
-examples/prodcons.cpp   demo: put plus flag, no receive
-examples/pi.cpp         demo: numeric integration plus allreduce
-```
+## Files
+
+    include/pgas.h          public API
+    src/init.cpp            startup, shutdown, error messages
+    src/heap.cpp            pgas_malloc, pgas_free
+    src/rma.cpp             put, get, atomics, locks
+    src/message.cpp         what happens when a message arrives
+    src/coll.cpp            barrier, broadcast, reductions
+    src/member.cpp          heartbeats and membership
+    src/transport_tcp.cpp   sockets
+    src/transport_grpc.cpp  gRPC version of the same
+    python/pgas.py          Python wrapper
