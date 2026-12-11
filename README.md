@@ -29,6 +29,11 @@ The design and results are in [REPORT.md](REPORT.md).
        192.168.1.20:25000
        192.168.1.21:25000
 
+   IPv6 addresses go in brackets, e.g. `[fe80::1414:2a7:5f83:704b%en0]:25000`.
+   This helps on phone hotspots that give the laptops no usable IPv4
+   address (`192.0.0.2`): find each laptop's address with
+   `ifconfig en0 | grep fe80`.
+
 5. Start one process per line. `PGAS_PE` is the line number, starting at 0.
 
        PGAS_PE=0 PGAS_HOSTFILE=hosts ./build/prodcons    # on .20

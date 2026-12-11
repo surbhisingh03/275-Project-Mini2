@@ -107,10 +107,14 @@ static void add_peer(int pe, int fd) {
 static int try_connect(int pe) {
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;        // IPv4 or IPv6, whatever the hostfile says
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(g.host[pe].c_str(), std::to_string(g.port[pe]).c_str(), &hints, &res)) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(res->ai_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
     int flags = fcntl(fd, F_GETFL);
     set_nonblocking(fd);
     int rc = connect(fd, res->ai_addr, res->ai_addrlen);
@@ -303,14 +307,16 @@ bool transport_start() {
     set_nonblocking(wake_pipe[0]);
     set_nonblocking(wake_pipe[1]);
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
+    // One IPv6 socket with V6ONLY off takes both IPv6 and IPv4 connections
+    int lfd = socket(AF_INET6, SOCK_STREAM, 0);
+    int one = 1, zero = 0;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in addr;
+    setsockopt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
+    struct sockaddr_in6 addr;
     memset(&addr, 0, sizeof addr);
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(g.port[g.me]);
+    addr.sin6_family = AF_INET6;
+    addr.sin6_addr = in6addr_any;
+    addr.sin6_port = htons(g.port[g.me]);
     if (bind(lfd, (struct sockaddr *)&addr, sizeof addr) < 0 || listen(lfd, 128) < 0) {
         fprintf(stderr, "pgas PE %d: can't listen on port %d: %s\n", g.me, g.port[g.me], strerror(errno));
         close(lfd);

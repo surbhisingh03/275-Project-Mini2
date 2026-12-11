@@ -65,13 +65,14 @@ void no_delay(int fd) {
 }
 
 int accept_one(int port) {
-    int lfd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    int lfd = socket(AF_INET6, SOCK_STREAM, 0), one = 1, zero = 0;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    struct sockaddr_in a;
+    setsockopt(lfd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);    // IPv4 too
+    struct sockaddr_in6 a;
     memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons(port);
+    a.sin6_family = AF_INET6;
+    a.sin6_addr = in6addr_any;
+    a.sin6_port = htons(port);
     if (bind(lfd, (struct sockaddr *)&a, sizeof a) < 0 || listen(lfd, 1) < 0) {
         perror("listen");
         exit(1);
@@ -84,11 +85,14 @@ int accept_one(int port) {
 int connect_to(const char *host, const char *port) {
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_INET;
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &res)) exit(1);
+    if (getaddrinfo(host, port, &hints, &res)) {
+        fprintf(stderr, "can't resolve %s\n", host);
+        exit(1);
+    }
     for (int i = 0; i < 100; i++) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int fd = socket(res->ai_family, SOCK_STREAM, 0);
         if (connect(fd, res->ai_addr, res->ai_addrlen) == 0) {
             no_delay(fd);
             return fd;

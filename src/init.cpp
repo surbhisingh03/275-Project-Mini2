@@ -35,11 +35,20 @@ static bool read_hostfile(const char *path) {
     while (fgets(line, sizeof line, f)) {
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
-        char host[256];
-        int port;
-        int got = sscanf(line, " %255[^: \t\r\n]:%d", host, &port);
-        if (got <= 0) continue;     // blank line
-        if (got != 2 || port <= 1024 || port > 65535) {
+        // "host:port", "1.2.3.4:port" or "[ipv6]:port". The port is after
+        // the last colon, so a bare IPv6 address without brackets also works.
+        char word[300];
+        if (sscanf(line, " %299s", word) != 1) continue;     // blank line
+        std::string s = word, host;
+        size_t colon = s.rfind(':');
+        int port = 0;
+        if (colon != std::string::npos) {
+            host = s.substr(0, colon);
+            port = atoi(s.c_str() + colon + 1);
+        }
+        if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+            host = host.substr(1, host.size() - 2);
+        if (host.empty() || port <= 1024 || port > 65535) {
             fprintf(stderr, "pgas: bad hostfile line: %s\n", line);
             fclose(f);
             return false;
