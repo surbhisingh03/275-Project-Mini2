@@ -1,82 +1,118 @@
+// Benchmarks, prints CSV:  test,pes,bytes,run,value,unit
+//   ./scripts/pgasrun -n 2 ./build/bench > results.csv
 #include "pgas.h"
 
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
+#include <algorithm>
+#include <stdio.h>
+#include <stdlib.h>
 #include <vector>
 
-static void sync_all() {
-    if (pgas_barrier_all() != PGAS_OK) {
-        std::fprintf(stderr, "barrier failed\n");
-        std::exit(1);
-    }
+const int RUNS = 5;
+int me, np;
+
+void row(const char *test, int bytes, int run, double value, const char *unit) {
+    printf("%s,%d,%d,%d,%.3f,%s\n", test, np, bytes, run, value, unit);
+}
+
+// prints p50 and p99 of a list of times in seconds
+void latency_row(const char *name, int bytes, int run, std::vector<double> &t) {
+    std::sort(t.begin(), t.end());
+    char label[64];
+    snprintf(label, sizeof label, "%s_p50", name);
+    row(label, bytes, run, t[t.size() / 2] * 1e6, "us");
+    snprintf(label, sizeof label, "%s_p99", name);
+    row(label, bytes, run, t[t.size() * 99 / 100] * 1e6, "us");
 }
 
 int main() {
     if (pgas_init() != PGAS_OK) return 1;
-    int me = pgas_my_pe();
-    int np = pgas_n_pes();
+    me = pgas_my_pe();
+    np = pgas_n_pes();
     if (np < 2) {
-        if (me == 0) std::fprintf(stderr, "bench needs at least 2 PEs\n");
-        pgas_finalize();
+        fprintf(stderr, "bench needs 2 or more PEs\n");
         return 1;
     }
+    if (me == 0) printf("test,pes,bytes,run,value,unit\n");
 
-    auto *cell = (int *)pgas_malloc(sizeof(int));
-    const int lat_n = 400;
-    sync_all();
-    double lat_us = 0;
-    if (me == 0) {
-        double t0 = pgas_wtime();
-        for (int i = 0; i < lat_n; i++) {
-            int v = i;
-            if (pgas_put(cell, &v, sizeof v, 1) != PGAS_OK || pgas_quiet() != PGAS_OK) return 1;
+    const int MAX = 1 << 20;
+    char *buf = (char *)pgas_malloc(MAX);
+    int64_t *cell = (int64_t *)pgas_malloc(8);
+    int64_t *lock = (int64_t *)pgas_malloc(8);
+    std::vector<char> local(MAX, 1);
+
+    // warm up
+    if (me == 0)
+        for (int i = 0; i < 500; i++) {
+            pgas_put(buf, local.data(), 8, 1);
+            pgas_quiet();
         }
-        lat_us = (pgas_wtime() - t0) * 1e6 / lat_n;
-    }
-    sync_all();
+    pgas_barrier_all();
 
-    const size_t bytes = 1u << 20;
-    auto *big = (uint8_t *)pgas_malloc(bytes);
-    std::vector<uint8_t> src(bytes, 1);
-    const int bw_n = 20;
-    sync_all();
-    double mb_s = 0;
-    if (me == 0) {
-        double t0 = pgas_wtime();
-        for (int i = 0; i < bw_n; i++) {
-            if (pgas_put(big, src.data(), bytes, 1) != PGAS_OK || pgas_quiet() != PGAS_OK) return 1;
+    for (int run = 0; run < RUNS; run++) {
+        // latency and throughput, PE 0 -> PE 1 while the others sit in the barrier
+        if (me == 0) {
+            for (int size : {8, 64, 512, 4096, 32768, 262144, 1048576}) {
+                int iters = size > 100000 ? 100 : 1000;
+                std::vector<double> put, get, at;
+                for (int i = 0; i < iters; i++) {
+                    double t = pgas_wtime();
+                    pgas_put(buf, local.data(), size, 1);
+                    pgas_quiet();
+                    put.push_back(pgas_wtime() - t);
+
+                    t = pgas_wtime();
+                    pgas_get(local.data(), buf, size, 1);
+                    get.push_back(pgas_wtime() - t);
+
+                    t = pgas_wtime();
+                    pgas_int64_fetch_add(cell, 1, 1);
+                    at.push_back(pgas_wtime() - t);
+                }
+                latency_row("put", size, run, put);
+                latency_row("get", size, run, get);
+                if (size == 8) latency_row("atomic", 8, run, at);
+            }
+
+            // 1 MB puts
+            double t = pgas_wtime();
+            for (int i = 0; i < 100; i++) pgas_put(buf, local.data(), MAX, 1);
+            pgas_quiet();
+            row("put_bandwidth", MAX, run, 100.0 * MAX / 1e6 / (pgas_wtime() - t), "MB/s");
+
+            // small puts: quiet after every one vs one quiet at the end
+            t = pgas_wtime();
+            for (int i = 0; i < 5000; i++) {
+                pgas_put(buf, local.data(), 8, 1);
+                pgas_quiet();
+            }
+            row("put_quiet_each", 8, run, 5000 / (pgas_wtime() - t), "ops/s");
+            t = pgas_wtime();
+            for (int i = 0; i < 5000; i++) pgas_put_nbi(buf, local.data(), 8, 1);
+            pgas_quiet();
+            row("put_quiet_once", 8, run, 5000 / (pgas_wtime() - t), "ops/s");
+            fflush(stdout);
         }
-        double secs = pgas_wtime() - t0;
-        mb_s = (bw_n * (double)bytes) / secs / 1e6;
-    }
-    sync_all();
+        pgas_barrier_all();
 
-    const int bar_n = 200;
-    sync_all();
-    double t0 = pgas_wtime();
-    for (int i = 0; i < bar_n; i++) sync_all();
-    double bar_us = (pgas_wtime() - t0) * 1e6 / bar_n;
+        double t = pgas_wtime();
+        for (int i = 0; i < 1000; i++) pgas_barrier_all();
+        if (me == 0) row("barrier", 0, run, (pgas_wtime() - t) * 1e6 / 1000, "us");
 
-    const int red_n = 200;
-    sync_all();
-    t0 = pgas_wtime();
-    for (int i = 0; i < red_n; i++) {
-        int64_t v = me, s = 0;
-        if (pgas_int64_sum_to_all(&s, &v, 1) != PGAS_OK) return 1;
-    }
-    double red_us = (pgas_wtime() - t0) * 1e6 / red_n;
+        // everybody hits the same counter, then the same lock
+        pgas_barrier_all();
+        t = pgas_wtime();
+        for (int i = 0; i < 2000; i++) pgas_int64_fetch_add(cell, 1, 0);
+        pgas_barrier_all();
+        if (me == 0) row("contended_add", 8, run, 2000.0 * np / (pgas_wtime() - t), "ops/s");
 
-    if (me == 0) {
-        std::printf("pes %d\n", np);
-        std::printf("put_ack_latency_us %.2f\n", lat_us);
-        std::printf("put_1MiB_MBps %.2f\n", mb_s);
-        std::printf("barrier_us %.2f\n", bar_us);
-        std::printf("allreduce_1xi64_us %.2f\n", red_us);
-        std::fflush(stdout);
+        t = pgas_wtime();
+        for (int i = 0; i < 200; i++) {
+            pgas_set_lock(lock);
+            pgas_clear_lock(lock);
+        }
+        pgas_barrier_all();
+        if (me == 0) row("contended_lock", 8, run, 200.0 * np / (pgas_wtime() - t), "ops/s");
     }
-    pgas_free(big);
-    pgas_free(cell);
     pgas_finalize();
     return 0;
 }

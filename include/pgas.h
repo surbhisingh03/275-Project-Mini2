@@ -1,34 +1,22 @@
 /*
- * pgas.h — a small peer-to-peer partitioned global address space.
+ * pgas.h - public API of our shared memory library
  *
- * This is an original library. The call shapes follow the OpenSHMEM idea
- * (symmetric heap, one-sided put/get, quiet/fence/barrier). It is not
- * derived from OpenMPI or Sandia OpenSHMEM source.
+ * Every process (PE) has a heap of the same size. pgas_malloc() is called by
+ * all PEs together and gives back the same offset on each one, so a local
+ * pointer + a PE number is enough to name memory on another machine.
  *
- * Memory model, short version
- * ---------------------------
- * Every PE owns one symmetric heap. pgas_malloc is collective: the same
- * call sequence on every PE reserves the same byte offset, which is the
- * global address. A put writes that offset on a remote PE. The remote
- * application does not receive a message; a progress thread deposits the
- * bytes into its heap.
+ * Memory model is relaxed:
+ *   pgas_put    returns when the source buffer can be reused
+ *   pgas_fence  puts to the same PE are applied in order
+ *   pgas_quiet  all my puts so far have been applied
+ *   pgas_barrier_all  quiet + wait for everybody
  *
- *   pgas_put     copies the source and returns (local completion).
- *   pgas_quiet   waits until those puts have been applied remotely.
- *   pgas_fence   waits until previously queued puts are on the wire,
- *                so a later put/atomic cannot pass them on that PE.
- *   pgas_barrier_all
- *                quiet, then a peer-to-peer barrier. After it returns,
- *                every PE has finished every put it issued before the
- *                barrier, and those puts are visible in the targets.
+ * Collectives (malloc, free, barrier, broadcast, reductions) have to be called
+ * by one thread on every PE in the same order.
  *
- * Publishing a buffer and a flag: put the buffer, fence, then
- * pgas_int64_set the flag. The consumer spins on pgas_int64_load.
- * Do not spin on a plain C load; the compiler can hoist it.
- *
- * Collectives are called by one thread per PE, in the same order on
- * every PE, the same way MPI collectives are. pgas_malloc and pgas_free
- * of a non-NULL pointer are collectives. pgas_free is LIFO.
+ * If a PE dies, the next collective on each survivor returns
+ * PGAS_ERR_PEER_DEAD exactly once. After that, collectives run on the
+ * survivors only.
  */
 #ifndef PGAS_H
 #define PGAS_H
@@ -40,88 +28,92 @@
 extern "C" {
 #endif
 
-#define PGAS_OK 0
-#define PGAS_ERR_INIT 1
-#define PGAS_ERR_STATE 2
-#define PGAS_ERR_PE 3
-#define PGAS_ERR_RANGE 4
-#define PGAS_ERR_ORDER 5
-#define PGAS_ERR_ARG 6
-#define PGAS_ERR_TIMEOUT 7
-#define PGAS_ERR_IO 8
-#define PGAS_ERR_NOMEM 9
+#define PGAS_OK             0
+#define PGAS_ERR_INIT       1
+#define PGAS_ERR_STATE      2
+#define PGAS_ERR_PE         3
+#define PGAS_ERR_RANGE      4
+#define PGAS_ERR_ALIGN      5
+#define PGAS_ERR_ARG        6
+#define PGAS_ERR_TIMEOUT    7
+#define PGAS_ERR_PEER_DEAD  8
+#define PGAS_ERR_NOMEM      9
+#define PGAS_ERR_MISMATCH  10   /* PEs called a collective with different args */
+#define PGAS_ERR_ISOLATED  11   /* lost contact with most of the other PEs */
+
+/* comparison for pgas_int64_wait_until */
+#define PGAS_EQ 0
+#define PGAS_NE 1
+#define PGAS_GT 2
+#define PGAS_GE 3
+#define PGAS_LT 4
+#define PGAS_LE 5
 
 typedef struct pgas_stats {
-    uint64_t puts;
-    uint64_t gets;
-    uint64_t put_bytes;
-    uint64_t get_bytes;
-    uint64_t atomics;
-    uint64_t barriers;
-    uint64_t broadcasts;
-    uint64_t reductions;
-    uint64_t bytes_sent;
-    uint64_t bytes_recv;
-    uint64_t outstanding_puts;
+    uint64_t puts, gets, atomics, barriers;
+    uint64_t put_bytes, get_bytes;
 } pgas_stats_t;
 
-/* PGAS_HOSTFILE and PGAS_PE are required. See README. */
+/* setup. needs PGAS_HOSTFILE and PGAS_PE, see README */
 int pgas_init(void);
 int pgas_finalize(void);
-
 int pgas_my_pe(void);
 int pgas_n_pes(void);
-double pgas_wtime(void);
+double pgas_wtime(void);            /* seconds */
 const char *pgas_version(void);
 const char *pgas_errmsg(int err);
+int pgas_last_error(void);          /* for calls that don't return a code */
+void pgas_get_stats(pgas_stats_t *out);
 
-/* Collective. size == 0 returns NULL and still synchronizes the heap. */
+/* symmetric heap */
 void *pgas_malloc(size_t size);
-/* NULL is a local no-op. Any other pointer is a collective LIFO free.
- * It barriers first, so remote atomics issued before free have finished
- * on every PE before the object disappears. */
 int pgas_free(void *ptr);
-
-/* Byte offset of a symmetric address, or (uint64_t)-1 if ptr is outside. */
 uint64_t pgas_local_offset(const void *ptr);
 int pgas_addr_is_symmetric(const void *addr, size_t nbytes);
 
-/*
- * put: write nbytes at dest on PE pe, reading them from source locally.
- * get: read nbytes at source on PE pe into dest locally.
- * dest (put) and source (get) are symmetric-heap addresses, usually the
- * pointer pgas_malloc returned on this PE. The offset is what travels.
- */
+/* one sided read/write. nbi = don't wait, finish with pgas_quiet */
 int pgas_put(void *dest, const void *source, size_t nbytes, int pe);
 int pgas_get(void *dest, const void *source, size_t nbytes, int pe);
+int pgas_put_nbi(void *dest, const void *source, size_t nbytes, int pe);
+int pgas_get_nbi(void *dest, const void *source, size_t nbytes, int pe);
 int pgas_quiet(void);
 int pgas_fence(void);
 
-/* Remote atomics are linearizable on the target PE. Bad arguments abort. */
+/* atomics, they run on the PE that owns the memory. All but set return the
+ * old value. Check pgas_last_error() if a peer could be dead. */
 int64_t pgas_int64_fetch(const int64_t *dest, int pe);
-void pgas_int64_set(int64_t *dest, int64_t value, int pe);
+void    pgas_int64_set(int64_t *dest, int64_t value, int pe);
+int64_t pgas_int64_swap(int64_t *dest, int64_t value, int pe);
 int64_t pgas_int64_fetch_add(int64_t *dest, int64_t value, int pe);
 int64_t pgas_int64_cswap(int64_t *dest, int64_t cond, int64_t value, int pe);
 
-/* Local atomic access to this PE's symmetric heap. */
+/* atomic access to our own heap */
 int64_t pgas_int64_load(const int64_t *addr);
-void pgas_int64_store(int64_t *addr, int64_t value);
+void    pgas_int64_store(int64_t *addr, int64_t value);
 
+/* wait until a word in our own heap satisfies the comparison */
+int pgas_int64_wait_until(int64_t *addr, int cmp, int64_t value);
+
+/* locks. the lock is an int64 from pgas_malloc, 0 = free */
+int pgas_set_lock(int64_t *lock);
+int pgas_test_lock(int64_t *lock);  /* 0 = got it, 1 = busy, -1 = error */
+int pgas_clear_lock(int64_t *lock);
+
+/* collectives */
 int pgas_barrier_all(void);
-
-/* dest must be writable on every PE. src is read only on root. */
 int pgas_broadcast(void *dest, const void *src, size_t nbytes, int root);
-
-/* Buffers are ordinary local memory. Every PE gets the combined result. */
 int pgas_int64_sum_to_all(int64_t *dest, const int64_t *src, int nelems);
 int pgas_int64_min_to_all(int64_t *dest, const int64_t *src, int nelems);
 int pgas_int64_max_to_all(int64_t *dest, const int64_t *src, int nelems);
 int pgas_double_sum_to_all(double *dest, const double *src, int nelems);
 
-void pgas_get_stats(pgas_stats_t *out);
+/* membership */
+int pgas_is_alive(int pe);
+int pgas_n_alive(void);
+int pgas_epoch(void);               /* goes up when the survivors agree a PE died */
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* PGAS_H */
+#endif

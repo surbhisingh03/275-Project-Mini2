@@ -61,11 +61,15 @@ if [ -z "$HF" ]; then
     fi
     TMP=$(mktemp "${TMPDIR:-/tmp}/pgas-hosts.XXXXXX")
     HF="$TMP"
-    BASE=$((20000 + (RANDOM % 20000)))
+    PORT=$((20000 + (RANDOM % 20000)))
     i=0
     while [ "$i" -lt "$N" ]; do
-        echo "127.0.0.1:$((BASE + i))" >> "$HF"
-        i=$((i + 1))
+        # skip ports that some other program is listening on
+        if ! nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+            echo "127.0.0.1:$PORT" >> "$HF"
+            i=$((i + 1))
+        fi
+        PORT=$((PORT + 1))
     done
 else
     if [ ! -f "$HF" ]; then
@@ -87,6 +91,9 @@ else
         exit 2
     fi
 fi
+
+# same key on every PE, so leftovers from an old run can't join this one
+export PGAS_KEY="${PGAS_KEY:-$$-$RANDOM}"
 
 pids=()
 cleanup() {
@@ -117,7 +124,7 @@ while [ "$i" -lt "$N" ]; do
                 for arg in "$@"; do
                     qcmd="$qcmd $(printf '%q' "$arg")"
                 done
-                ssh -o BatchMode=yes "$host" "cd '$PWD' && PGAS_PE=$i PGAS_HOSTFILE='$HF' $qcmd" &
+                ssh -o BatchMode=yes "$host" "cd '$PWD' && PGAS_PE=$i PGAS_HOSTFILE='$HF' PGAS_KEY='$PGAS_KEY' $qcmd" &
                 pids+=($!)
                 ;;
         esac
