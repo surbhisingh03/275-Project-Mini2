@@ -11,6 +11,7 @@ static std::thread *hb_thread;
 static std::atomic<bool> hb_stop{false};
 
 static void heartbeat_loop() {
+    trace_who = "hb";
     int64_t last_loop = now_ms();
     while (!hb_stop) {
         std::this_thread::sleep_for(std::chrono::microseconds(g.hb_ms * 1000 / 2));
@@ -27,13 +28,16 @@ static void heartbeat_loop() {
         }
         for (int pe = 0; pe < g.n && !hb_stop; pe++) {
             if (pe == g.me || (gone & bit(pe))) continue;
-            if (now - g.last_sent[pe] >= g.hb_ms) send_msg(pe, new_msg(OP_HEARTBEAT));
+            if (now - g.last_sent[pe] >= g.hb_ms) {
+                if (tracing(2)) trace("-> heartbeat to PE %d (nothing else sent for %d ms)", pe, g.hb_ms);
+                send_msg(pe, new_msg(OP_HEARTBEAT));
+            }
 
             // last_seen is 0 until the first message, it may still be starting
             if (g.last_seen[pe] == 0) continue;
             if (we_stalled) saw_peer(pe);
             if (now - g.last_seen[pe] > g.hb_ms * g.hb_miss) {
-                fprintf(stderr, "pgas PE %d: no heartbeat from PE %d\n", g.me, pe);
+                note("no heartbeat from PE %d",  pe);
                 mark_dead(bit(pe));
             }
         }
@@ -60,10 +64,15 @@ void check_agreement() {
     int before = g.n - g.epoch;
     int after = g.n - new_epoch;
     if (after * 2 < before) {
-        fprintf(stderr, "pgas PE %d: lost most of the other PEs, stopping\n", g.me);
+        note("lost most of the other PEs, stopping");
         g.isolated = true;
     }
+    if (tracing())
+        trace("all survivors agree: dead = %s, epoch %u -> %u. Collectives continue without them", pe_set(g.dead).c_str(),
+              g.epoch, new_epoch);
     g.epoch = new_epoch;
+    g.agreed_dead = g.dead;     // replica_after_agreement picks this up
+    g.agreed_new = true;
     g.cv.notify_all();
 }
 
@@ -76,13 +85,15 @@ void mark_dead(uint64_t mask) {
         dead = g.dead;
         gone = g.dead | g.left | bit(g.me);
 
-        // fail everything that was waiting on them
-        for (int pe = 0; pe < g.n; pe++) {
+        // Fail everything that was waiting on them. With replication the
+        // memory survives on the buddy, so it's resent there after the
+        // agreement instead (resend_after_failover).
+        for (int pe = 0; pe < g.n && !g.rep_mode; pe++) {
             if (!(fresh & bit(pe))) continue;
             if (g.inflight[pe]) g.put_error = PGAS_ERR_PEER_DEAD;
             g.inflight[pe] = 0;
         }
-        for (auto it = g.requests.begin(); it != g.requests.end();) {
+        for (auto it = g.requests.begin(); it != g.requests.end() && !g.rep_mode;) {
             Request &r = it->second;
             if ((fresh & bit(r.pe)) && !r.done) {
                 r.done = true;
@@ -97,18 +108,24 @@ void mark_dead(uint64_t mask) {
         check_agreement();
         g.cv.notify_all();
     }
-    if (!fresh) return;
+    if (!fresh) {
+        replica_after_agreement();      // a report from someone else may have completed it
+        return;
+    }
 
     for (int pe = 0; pe < g.n; pe++) {
         if (fresh & bit(pe)) {
-            fprintf(stderr, "pgas PE %d: PE %d is dead\n", g.me, pe);
+            note("PE %d is dead",  pe);
             transport_close(pe);
         }
     }
+    replica_peer_dead(fresh);
+    if (tracing()) trace("-> telling every survivor that %s is dead", pe_set(dead).c_str());
     Msg m = new_msg(OP_MEMBER);
     m.a = dead;
     for (int pe = 0; pe < g.n; pe++)
         if (!(gone & bit(pe))) send_msg(pe, m);
+    replica_after_agreement();
 }
 
 void member_msg(int src, uint64_t mask) {

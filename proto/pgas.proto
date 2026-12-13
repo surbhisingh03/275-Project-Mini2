@@ -12,6 +12,7 @@ message Packet {
   sint64 a = 7;
   sint64 b = 8;
   bytes data = 9;
+  uint32 target = 10;   // logical PE whose memory it is for (replication)
 }
 
 // one stream per pair of PEs, the lower PE opens it

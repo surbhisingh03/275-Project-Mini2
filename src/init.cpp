@@ -71,6 +71,7 @@ extern "C" int pgas_init(void) {
     int one = 1;
     if (*(char *)&one != 1) return init_error("only little endian machines are supported");
 
+    g.t0 = pgas_wtime();
     const char *hostfile = getenv("PGAS_HOSTFILE");
     const char *pe = getenv("PGAS_PE");
     if (!hostfile || !pe) return init_error("set PGAS_HOSTFILE and PGAS_PE, or use scripts/pgasrun");
@@ -84,6 +85,7 @@ extern "C" int pgas_init(void) {
     g.me = id;
 
     g.debug = getenv("PGAS_DEBUG") && atoi(getenv("PGAS_DEBUG"));
+    g.trace = getenv("PGAS_TRACE") ? atoi(getenv("PGAS_TRACE")) : 0;
     g.start_timeout = env_num("PGAS_STARTUP_TIMEOUT", 15);
     g.timeout = env_num("PGAS_COLL_TIMEOUT", 15);
     g.hb_ms = env_num("PGAS_HB_MS", 200);
@@ -106,8 +108,24 @@ extern "C" int pgas_init(void) {
     if (p == MAP_FAILED) return init_error("mmap failed");
     g.heap = (char *)p;
 
+    // buddy replication, features 15 and 16 (replica.cpp)
+    const char *rep = getenv("PGAS_REPLICATE");
+    std::string r = rep ? rep : "";
+    if (r == "" || r == "0" || r == "off") g.rep_mode = REP_OFF;
+    else if (r == "async") g.rep_mode = REP_ASYNC;
+    else if (r == "sync" || r == "1") g.rep_mode = REP_SYNC;
+    else return init_error("PGAS_REPLICATE must be off, async or sync");
+    if (!replica_init()) return init_error("mmap failed for the buddy backup");
+
     signal(SIGPIPE, SIG_IGN);
+    if (tracing())
+        trace("starting: I am PE %d of %d at %s:%d, heap %zu MB. Connecting to every other PE, no server", g.me, g.n,
+              g.host[g.me].c_str(), g.port[g.me], g.heap_size >> 20);
     if (!transport_start()) return init_error("could not connect to all PEs");
+    if (tracing()) {
+        const char *mode[] = {"off", "async", "sync"};
+        trace("connected to all %d other PE(s), one connection each. Replication: %s", g.n - 1, mode[g.rep_mode]);
+    }
     start_heartbeat();
     g.ready = true;
     return set_error(pgas_barrier_all());
@@ -116,6 +134,7 @@ extern "C" int pgas_init(void) {
 extern "C" int pgas_finalize(void) {
     if (!g.ready) return set_error(PGAS_ERR_STATE);
 
+    if (tracing()) trace("finalize: last barrier, then say BYE and close");
     // if somebody died, the first barrier just tells us so. try again
     int err = pgas_barrier_all();
     for (int i = 0; i < g.n && err == PGAS_ERR_PEER_DEAD; i++) err = pgas_barrier_all();
@@ -133,6 +152,7 @@ extern "C" int pgas_finalize(void) {
     g.ready = false;
     g.stopping = true;
     transport_stop();
+    replica_stop();
     munmap(g.heap, g.heap_size);
     g.heap = nullptr;
     return set_error(err);

@@ -108,9 +108,20 @@ int pgas_int64_max_to_all(int64_t *dest, const int64_t *src, int nelems);
 int pgas_double_sum_to_all(double *dest, const double *src, int nelems);
 
 /* membership */
-int pgas_is_alive(int pe);
+int pgas_is_alive(int pe);          /* is the process alive */
 int pgas_n_alive(void);
 int pgas_epoch(void);               /* goes up when the survivors agree a PE died */
+
+/* Buddy replication, set PGAS_REPLICATE=sync or async on every PE (default
+ * off). Each PE's memory is copied to the next live PE. When a PE dies, that
+ * buddy serves its memory from then on, so puts, gets and atomics to the dead
+ * PE keep working and pgas_n_pes() stays the same. sync: a write is
+ * acknowledged once the backup has it. async: faster, but the last writes
+ * before a crash can be lost. Only writes made through this library are
+ * copied; after plain C stores into your own heap, call pgas_backup. */
+int pgas_replication(void);         /* 0 off, 1 async, 2 sync */
+int pgas_host_of(int pe);           /* process serving PE pe's memory now */
+int pgas_backup(const void *ptr, size_t nbytes);
 
 #ifdef __cplusplus
 }

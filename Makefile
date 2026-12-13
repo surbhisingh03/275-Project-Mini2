@@ -8,11 +8,11 @@ B = build
 TRANSPORT = tcp
 LIBS = -pthread
 
-OBJS = $(B)/init.o $(B)/heap.o $(B)/message.o $(B)/rma.o $(B)/coll.o $(B)/member.o \
+OBJS = $(B)/init.o $(B)/heap.o $(B)/message.o $(B)/rma.o $(B)/coll.o $(B)/member.o $(B)/replica.o \
        $(B)/transport_$(TRANSPORT).o
 
 PROGS = $(B)/test_core $(B)/test_sync $(B)/test_c_api $(B)/bench $(B)/pi $(B)/prodcons \
-        $(B)/counter $(B)/kvtable $(B)/heat $(B)/failover $(B)/mixed
+        $(B)/counter $(B)/kvtable $(B)/heat $(B)/failover $(B)/mixed $(B)/buddy
 
 all: $(B)/libpgas.a $(B)/libpgas.so $(PROGS) $(B)/baseline
 
@@ -60,6 +60,10 @@ test: all
 	./scripts/pgasrun -n 3 ./$(B)/heat 30000 100
 	./scripts/test_fault.sh $(B)
 
+# buddy replication and failover, features 15 and 16
+test-replica: all
+	./scripts/test_buddy.sh $(B)
+
 # C and Python PEs in the same job
 test-python: all
 	./scripts/pgasrun -n 4 ./scripts/mixed.sh
@@ -96,5 +100,5 @@ build/grpc/%.pb.o: build/grpc/%.pb.cc
 clean:
 	rm -rf build
 
-.PHONY: all test test-python demo bench grpc test-grpc clean
+.PHONY: all test test-replica test-python demo bench grpc test-grpc clean
 .SECONDARY:

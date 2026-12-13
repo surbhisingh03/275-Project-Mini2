@@ -35,6 +35,7 @@ static Packet to_packet(const Msg &m, const void *data) {
     p.set_op(m.op);
     p.set_src(m.src);
     p.set_epoch(m.epoch);
+    p.set_target(m.target);
     p.set_code(m.code);
     p.set_seq(m.seq);
     p.set_offset(m.offset);
@@ -48,6 +49,7 @@ static Msg to_msg(const Packet &p) {
     Msg m = new_msg(p.op());
     m.src = p.src();
     m.epoch = p.epoch();
+    m.target = p.target();
     m.code = p.code();
     m.seq = p.seq();
     m.offset = p.offset();
@@ -64,20 +66,23 @@ static Packet hello() {
     m.epoch = g.n;
     m.seq = g.key;
     m.offset = g.heap_size;
+    m.a = g.rep_mode;
     return to_packet(m, NULL);
 }
 
 static bool hello_matches(const Packet &p) {
     return p.op() == OP_HELLO && p.code() == VERSION && p.epoch() == (uint32_t)g.n &&
-           p.seq() == g.key && p.offset() == g.heap_size;
+           p.seq() == g.key && p.offset() == g.heap_size && p.a() == g.rep_mode;
 }
 
 // Read until the stream ends, with a second thread doing the writes. The reader
 // must never block on a write or two PEs could get stuck on each other.
 template <class Stream>
 static void run_stream(int pe, Stream *stream) {
+    trace_who = "net";
     Peer &p = peers[pe];
     std::thread writer([&] {
+        trace_who = "net";
         std::unique_lock<std::mutex> lk(p.mu);
         while (true) {
             p.cv.wait(lk, [&] { return p.closing || !p.out.empty(); });

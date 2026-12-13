@@ -1,0 +1,607 @@
+# Findings from testing on two laptops
+
+Notes from running the library on two MacBooks, first over a phone hotspot and
+then over a wired router (December 2026). What went wrong, why, and what we did
+about it. The results so far are at the end.
+
+## Setup 1: phone hotspot
+
+| | |
+| --- | --- |
+| Network | iPhone Personal Hotspot, both laptops on Wi-Fi (`en0`) |
+| Addresses | IPv6 link-local (`fe80::...%en0`) |
+| Laptop B | PE 0 (and PE 1 in 4-PE runs), listed first in the hostfile |
+| Laptop A | PE 1 (PE 2 and PE 3 in 4-PE runs) |
+| Code | commit `929a956` (IPv6 support), rebuilt on both laptops |
+
+Environment, set in each terminal on both laptops:
+
+    export PGAS_KEY=demo1 PGAS_STARTUP_TIMEOUT=60 PGAS_COLL_TIMEOUT=300 PGAS_HB_MS=1000 PGAS_HB_MISS=10
+
+For the failure tests, `PGAS_HB_MS=500 PGAS_HB_MISS=6` notices a dead PE faster.
+
+`hosts` (2 PEs):
+
+    [fe80::<laptop B>%en0]:25000
+    [fe80::<laptop A>%en0]:25000
+
+`hosts4` (4 PEs):
+
+    [fe80::<laptop B>%en0]:25000
+    [fe80::<laptop B>%en0]:25001
+    [fe80::<laptop A>%en0]:25000
+    [fe80::<laptop A>%en0]:25001
+
+Find the address with `ifconfig en0 | grep "inet6 fe80"`. It can change when a
+laptop reconnects or restarts, so check it before every session. Don't commit
+`hosts` or `hosts4`.
+
+Start the laptop with the higher PE numbers (A) first. The other one has
+`PGAS_STARTUP_TIMEOUT` seconds to start.
+
+## Setup 2: router with USB-C Ethernet (works, preferred)
+
+| | |
+| --- | --- |
+| Network | home router, each laptop on a LAN port with a USB-C Ethernet adapter. The router has no internet. |
+| Laptop A | Ethernet `en6`, `192.168.0.102` (DHCP from the router) |
+| Laptop B | Ethernet `en5`, `192.168.0.103` (DHCP from the router) |
+| Internet | stays on Wi-Fi: Wi-Fi is first in the service order on both laptops (finding 10) |
+| Round trip | `ping` about 1.7-2.0 ms, no loss |
+| Code | commit `929a956`, rebuilt on both laptops |
+
+`hosts` (2 PEs), B first as before:
+
+    192.168.0.103:25000
+    192.168.0.102:25000
+
+`hosts4` (4 PEs):
+
+    192.168.0.103:25000
+    192.168.0.103:25001
+    192.168.0.102:25000
+    192.168.0.102:25001
+
+Plain IPv4 works here, so the fe80 addresses aren't needed. The default
+timeouts were fine; none of the hotspot settings were needed.
+
+Find each laptop's Ethernet device with `networksetup -listallhardwareports`
+("USB 10/100/1000 LAN"), then its address with `ipconfig getifaddr en6`.
+
+## Problems we hit
+
+### 1. No Ethernet port
+
+The MacBooks have no Ethernet port, so we couldn't use the switch. Other ways to
+connect them: USB-C Ethernet adapters, a Thunderbolt cable (Thunderbolt Bridge),
+the same Wi-Fi, or several PEs on one laptop (`scripts/pgasrun -n N`). We used a
+phone hotspot.
+
+School Wi-Fi usually doesn't let laptops talk to each other, so it is no use here.
+
+### 2. The hotspot gives no real IPv4 address
+
+`ipconfig getifaddr en0` printed nothing, and `ifconfig en0` showed:
+
+    inet 192.0.0.2 netmask 0xffffffff
+
+**Why:** the phone's carrier network is IPv6-only. macOS makes up `192.0.0.2`
+(464XLAT/CLAT) so IPv4 internet still works. Both laptops get the same fake
+address, so they can't reach each other over IPv4.
+
+**What didn't work:** adding a manual IPv4 address on Wi-Fi
+(`sudo ifconfig en0 alias 10.10.10.x`). The phone didn't pass IPv4 between the
+laptops. `ping6 ff02::1%en0` (ping every device on the network) did show the
+other laptop, so IPv6 between the laptops works.
+
+**What we did:** added IPv6 support (commit `929a956`):
+
+- `src/init.cpp`: the hostfile accepts `[ipv6]:port`. The port is after the last colon.
+- `src/transport_tcp.cpp`: connects with `AF_UNSPEC`. Listens on an IPv6 socket
+  with `IPV6_V6ONLY` off, so it takes IPv4 and IPv6 connections.
+- `tests/baseline.cpp`: the same change, so the TCP baseline also runs over IPv6.
+
+`make test` on one laptop still passes. Plain IPv4 hostfiles work as before.
+
+### 3. The manual IPv4 address broke school Wi-Fi
+
+After the hotspot tests, Laptop A wouldn't work on school Wi-Fi.
+
+**Why:** the `10.10.10.1` alias was still on `en0`, and with a `/8` mask (the
+command had no `netmask` keyword). School Wi-Fi uses `10.x.x.x`, so the two
+clashed.
+
+**Fix:** `sudo ifconfig en0 -alias 10.10.10.1`, then `sudo ipconfig set en0 DHCP`,
+or restart. We don't need the alias any more.
+
+**Side note:** `networksetup -getairportnetwork en0` says "not associated" even when
+connected, on recent macOS. Don't trust it.
+
+### 4. `git push` did nothing
+
+`git commit` opened `.git/COMMIT_EDITMSG` in VS Code. It was closed without a
+message, so the commit was aborted and there was nothing to push. Use
+`git commit -m "..."`.
+
+### 5. Laptop B doesn't accept incoming connections
+
+PE 0 on Laptop A: `can't reach PE 1 at fe80::...`. Ping from B to A worked, ping
+from A to B didn't.
+
+**Why:** something on Laptop B (the macOS firewall or stealth mode) blocks incoming
+traffic. B can open connections, it just can't accept them. In our transport the
+lower PE dials the higher one, so whoever has PE 1 must accept.
+
+**What we did:** listed Laptop B first in the hostfile, so it has the lower PEs and
+only ever dials out. The baseline benchmark's `echo` server also runs on Laptop A.
+
+The other fix would be to turn off Laptop B's firewall. Both work.
+
+### 6. Laptop B ran an old binary
+
+Laptop B printed `pgas_init: could not connect to PE 1 at [...]`. That message is
+not in the current code. It was in the old `src/pgas.cpp` (commit `d2a9370`).
+
+**Why:** Laptop B had pulled the new code but not rebuilt it.
+
+**Fix:** `make clean && make` after every pull. Check with
+`git log -1 --oneline` that both laptops are on the same commit.
+
+### 7. `test_sync` failed on the shared counter
+
+    FAIL pe 0 line 122: pgas_int64_fetch(c, 0) == 5000 * (int64_t)np
+    pgas PE 1: PE 0 is dead
+
+**Why:** a timeout, not a bug. In `test_counter` (`tests/test_sync.cpp:118`)
+each PE does 5000 blocking `fetch_add` calls on PE 0. On PE 0 they are local and
+take no time. On PE 1 every call is a full round trip over the hotspot (15-40 ms),
+so 5000 take 75-200 s. With `PGAS_COLL_TIMEOUT=60`, PE 0 gave up at the barrier,
+read a counter below 10000 and failed. Then it exited, and PE 1 reported it as dead.
+
+**Fix:** `export PGAS_COLL_TIMEOUT=300` on both laptops. `counter 2000` needs it too.
+
+**For the report:** every blocking atomic costs one network round trip. Over Wi-Fi
+that's thousands of times slower than on one machine. Use non-blocking puts and
+fewer, bigger operations. Also: when PE 0 exited, PE 1 noticed straight away.
+
+### 8. `test_sync` failed again: both PEs said the other one was dead
+
+With `PGAS_COLL_TIMEOUT=300`, both laptops printed at about the same time:
+
+    pgas PE 1: no heartbeat from PE 0
+    pgas PE 0: no heartbeat from PE 1
+    FAIL pe 0/1 line 122: pgas_int64_fetch(c, 0) == 5000 * (int64_t)np
+
+**Why:** a PE is declared dead after `PGAS_HB_MS x PGAS_HB_MISS` with nothing
+received (500 ms x 6 = 3 s, `src/member.cpp:34`). Any message counts, and both
+PEs were sending all the time. So when both give up together, the hotspot carried
+nothing in either direction for over 3 s. Phone hotspots do that: the phone
+saving power or locking its screen, AirDrop (AWDL) taking the Wi-Fi radio to
+another channel, or TCP waiting longer and longer to resend after packet loss.
+
+**Fix:**
+
+- More slack: `export PGAS_HB_MS=1000 PGAS_HB_MISS=10` (dead after 10 s).
+- Steadier link: phone awake and plugged in, AirDrop off on both laptops
+  (`sudo ifconfig awdl0 down` until restart), everything close together.
+- Check the link: `ping6 -c 300 -i 0.2 <A>%en0` from B. Look at loss and max time.
+- For the failure tests the shorter settings are fine again (500 x 6), because
+  they don't make thousands of round trips.
+
+**For the report:**
+
+- The failure detector worked as designed, but a long pause on the link looks
+  the same as a crash. Short timeouts catch crashes fast but give false alarms
+  on Wi-Fi. Long ones don't, but take longer to notice a real crash.
+- With 2 PEs each side lost exactly half. Quorum only stops a PE when *more*
+  than half is gone, so both would have carried on alone. This is the split brain
+  case from IMPLEMENTATION.md, and here it happened by accident.
+
+### 9. eduroam doesn't let laptops reach each other
+
+Both laptops were on the same eduroam subnet (`10.250.0.0/16`). A `nc` test on
+port 41873 never arrived. Ping failed both ways, and neither laptop could find
+the other's hardware address (`arp` showed "incomplete" on B and "no entry" on A).
+
+**Why:** eduroam has client isolation. The network drops traffic between
+connected devices, whatever the laptops' firewalls say. Laptop A's firewall was
+set up correctly (block-all off, signed software allowed, stealth off).
+
+**What we did:** stopped there and didn't try to get around it, which could break
+the school network's rules. Hole punching wouldn't help anyway, because isolation
+drops traffic in both directions. On eduroam we use Tailscale: its relays carry
+the traffic over the internet, encrypted, so the laptops don't need to talk
+directly. Its `100.x.y.z` addresses work with the code as it is.
+
+### 10. Plugging into the router cut off the internet
+
+As soon as the Ethernet cable was in, Wi-Fi internet stopped working on the laptop.
+
+**Why:** macOS sends internet traffic over the highest service in the network
+service order that is connected. The USB Ethernet adapter was above Wi-Fi, and
+the router has no internet connection.
+
+**Fix:** System Settings → Network → "…" → Set Service Order, drag Wi-Fi above
+the USB LAN adapter. Check with `route -n get default` (should say `en0`) and
+`route -n get 192.168.0.103` (should say the Ethernet device). Traffic between
+the laptops still goes over the cable, because `192.168.0.0/24` is only reachable
+through it. If it still breaks, give the Ethernet adapter a manual IP with no
+router (gateway).
+
+**Watch out:** the router's subnet must not overlap with the Wi-Fi one. School
+Wi-Fi is `10.251.0.0/16`, the router is `192.168.0.0/24`, so no clash.
+
+### 11. "No route to host" from inside VS Code
+
+`ping 192.168.0.103` run from VS Code (Claude Code's shell) on Laptop A gave
+`sendto: No route to host`, but the same ping from the user's terminal worked
+(about 2 ms). `arp -a` already had B's hardware address, so the cable and router
+were fine.
+
+**Why:** macOS Local Network privacy. An app that hasn't been allowed to use the
+local network gets `EHOSTUNREACH`, which looks like a routing problem. It would
+block our PGAS programs too if started from that app.
+
+**Fix:** System Settings → Privacy & Security → Local Network, turn on Visual
+Studio Code and Terminal, then quit and reopen the app. Or run the programs from
+Terminal.app.
+
+### 12. Both PEs rejected each other: different `PGAS_KEY`
+
+    A: pgas PE 1: rejected a connection, it's not from our job
+    B: pgas PE 0: PE 1 refused us (different key, heap size, hostfile or version)
+
+**Why:** Laptop B still had `PGAS_KEY=demo1` exported from the hotspot sessions
+(the `export` line in Setup 1). Laptop A had no key. The handshake compares the
+protocol version, the number of hostfile lines, the heap size and the key
+(`src/transport_tcp.cpp`, `hello_matches`). Everything else matched.
+
+**Fix:** `unset PGAS_KEY` on B, or set the same key on both. When the handshake
+fails, check `echo "[$PGAS_KEY] [$PGAS_HEAP_SIZE]"` on both laptops first.
+
+**For the report:** the check did its job. It is meant to stop a process from
+another run joining by accident, and it did, with a clear message on both
+sides. The message could say *which* field differs, though; that would have
+saved a round of checking.
+
+### 13. `failover`: startup failed, then "Address already in use"
+
+First try:
+
+    B: pgas PE 0: can't reach PE 1 at 192.168.0.103:25001
+    A: pgas PE 3: only 1 of 3 lower PEs connected
+
+Second try, on A:
+
+    pgas PE 2: can't listen on port 25000: Address already in use
+
+**Why:** first, PE 1 on B was started too late. All PEs must connect within
+`PGAS_STARTUP_TIMEOUT` (15 s), and starting 4 terminals by hand is close to that.
+Killing PE 2 by hand was also too slow: `failover` runs 200 rounds of about
+20 ms, so it is over in about 5 s. Second, an old `failover` had been stopped with
+Ctrl+Z, not Ctrl+C. `ps` showed it in state `T` (suspended), still holding port 25000.
+
+**Fix:**
+
+- `PGAS_STARTUP_TIMEOUT=60` for 4-PE runs started by hand.
+- Let the program kill itself: `./build/failover 200 2 kill` on all 4 PEs makes
+  PE 2 kill itself at round 10.
+- Free the port: `lsof -nP -iTCP:25000-25001`, then `kill -9 <pid>`. Stop
+  programs with Ctrl+C, never Ctrl+Z.
+
+## PGAS-TCP vs PGAS-gRPC
+
+Both are the same PGAS library. Only the transport under it changes:
+PGAS-TCP uses our own sockets (`src/transport_tcp.cpp`), PGAS-gRPC uses gRPC
+(`src/transport_grpc.cpp`). This answers the brief's "dependency complexity
+versus bespoke" question with numbers.
+
+**PGAS-gRPC works.** It had never been compiled before. With Homebrew gRPC
+1.86.0 and protobuf 36.2 it compiled on the first try (`make grpc`) and passed
+the whole `make test` suite, including both failover tests (kill noticed after
+about 5 ms, freeze after about 790 ms). README and REPORT still say it is
+untested; update them.
+
+Measured on Laptop A (Apple M1), one laptop over loopback, 2 PEs, median of 3
+runs. Raw data in `results/transport/`.
+
+Footprint:
+
+| | PGAS-TCP | PGAS-gRPC | |
+| --- | --- | --- | --- |
+| extra packages to install | 0 | 7 (grpc, protobuf, abseil, openssl, c-ares, re2, ca-certificates) | |
+| install size | 0 | about 94 MB | |
+| `libpgas.so` | 106 KB | 348 KB | 3.3x |
+| `libpgas.a` | 1.7 MB | 8.2 MB | 4.7x |
+| libraries loaded by an example | 2 (libc++, libSystem, both part of macOS) | 87 (78 are abseil) | 43x |
+| clean build | 8.2 s | 11.9 s | 1.45x |
+| transport code we maintain | 353 lines | 213 lines + 20-line `.proto` | 0.6x |
+| code generated by `protoc` | 0 | 1,679 lines | |
+| memory per process (prodcons) | 1.5 MB | 18 MB | 12x |
+
+Speed:
+
+| | PGAS-TCP | PGAS-gRPC | |
+| --- | ---: | ---: | ---: |
+| put 8 B, p50 | 24.7 us | 96.0 us | 3.9x slower |
+| put 8 B, p99 | 45.8 us | 130.6 us | 2.9x slower |
+| put 1 MB, p50 | 169 us | 358 us | 2.1x slower |
+| 1 MB put bandwidth | 11,356 MB/s | 4,755 MB/s | 0.42x |
+| barrier | 18 us | 55 us | 3.1x slower |
+| contended `fetch_add` | 79.8k ops/s | 20.6k ops/s | 0.26x |
+| lock + unlock | 39.7k ops/s | 10.2k ops/s | 0.26x |
+| 8 B puts, one quiet at the end | 316k ops/s | 47.6k ops/s | 0.15x |
+
+**For the report:**
+
+- gRPC means about 40% less transport code to write, plus tested framing.
+- PGAS-TCP has no dependencies, is 3x smaller, uses 12x less memory and has about
+  4x lower latency for small messages. gRPC's fixed cost per message (HTTP/2
+  framing, protobuf encoding, its own threads) hurts most on small operations,
+  which is what PGAS mostly does (atomics, locks, flags). For 1 MB the gap is about 2x.
+- Owning gRPC means 87 libraries pinned to matching gRPC/protobuf/abseil
+  versions on every machine. PGAS-TCP needs only a C++17 compiler.
+- Our choice: PGAS-TCP. Keeping the transport behind four functions is what let
+  us build and measure the gRPC option without touching the rest.
+- Not measured yet: the two-laptop comparison (needs `brew install grpc
+  pkg-config && make grpc` on B too). The network round trip should make the
+  gap smaller there.
+
+### How the two transports differ inside
+
+Everything above the transport is shared and produces the same 56-byte `Msg`
+header plus data. The transport is four functions (`src/internal.h:138`).
+
+| | PGAS-TCP | PGAS-gRPC |
+| --- | --- | --- |
+| connection per pair of PEs | one TCP socket | one gRPC bidirectional stream over HTTP/2 |
+| on the wire | the `Msg` struct as it is in memory, then the data | protobuf `Packet` (every field copied, data copied), in HTTP/2 frames |
+| who sends | the calling thread writes to the socket itself if nothing is queued | queued; a per-peer writer thread wakes up, then gRPC's own threads write |
+| who receives | one progress thread `poll()`s all sockets | gRPC threads decode, a per-peer reader thread calls `handle_msg` |
+| threads per process, 4 PEs | **3** (main, progress, heartbeat) | **20** (reader + writer per peer, plus gRPC's pool) |
+| listens on | IPv6 socket with V6ONLY off: IPv4 and IPv6 | `0.0.0.0`: **IPv4 only** |
+
+Measured thread counts with `ps -M` during a 4-PE `failover` run on one laptop.
+
+**Cost per message:** a round trip (put + ACK) is about **71 us** slower with gRPC
+(96 vs 25 us on loopback): protobuf copy, waking the writer thread, encoding,
+HTTP/2 framing, and two or three hand-offs between gRPC threads, in each direction.
+For 8 B that's almost all the work; for 1 MB copying the data dominates, so the
+gap shrinks to about 2x.
+
+**Prediction to check across laptops:** with a 2 ms round trip on the router,
+71 us is about 3.5% more per operation, so PGAS-gRPC should be nearly as fast
+as PGAS-TCP there.
+
+**PGAS-gRPC would not have worked on the hotspot:** it listens on `0.0.0.0`,
+so it can't accept the IPv6 link-local (`fe80`) connections Setup 1 needed. The
+IPv6 change in commit `929a956` only touched the TCP transport. Fine on the router
+(IPv4). Fix if needed: listen on `[::]` instead.
+
+### When to use which
+
+The API and behaviour are the same, so this is a deployment choice; a rebuild
+switches it.
+
+- **PGAS-TCP (default):** trusted LAN or cluster, many small operations
+  (atomics, locks, flags), small footprint wanted.
+- **PGAS-gRPC:** only when gRPC buys something: TLS/authentication (one-line
+  change from `InsecureChannelCredentials`; PGAS-TCP has no encryption), fitting
+  into existing gRPC/HTTP/2 infrastructure (proxies, service mesh, monitoring),
+  slow networks where 71 us disappears in the round trip, or mostly large
+  transfers.
+- **Not a reason:** "other languages for free". The `.proto` can generate Go or
+  Java stubs, but the PGAS logic (heap, atomics, barrier, membership) is in C++, so
+  a Go PE would have to reimplement all of it. Language support comes from the C
+  API (and ctypes for Python), not from gRPC.
+
+## Buddy replication and failover (design doc features 15 and 16)
+
+Built on 2026-12-11, in `src/replica.cpp`. Off by default; `PGAS_REPLICATE=sync`
+or `async` on every PE turns it on. The handshake checks that all PEs use the
+same setting. The wire format changed (a `target` field), so `VERSION` is now 3:
+**both laptops must pull and rebuild**, or they refuse each other.
+
+### How it works
+
+- **Who serves what:** logical PE L's memory lives on `host_of(L)`, the first
+  live process at or after L in the ring. While everyone is alive that's L.
+  The host's **buddy** is the next live process after it.
+- **Feature 15, replication:** the host applies a put or atomic, then sends the
+  result to its buddy, in the order it applied them. *sync*: the writer's ACK
+  waits for the buddy's confirmation. *async*: ACK straight away.
+- **Feature 16, promotion:** when a host dies, its buddy is by definition the
+  new `host_of(L)`. After the survivors agree on the dead set, it turns the backup
+  into the live copy. `pgas_n_pes()` doesn't change. Writers resend everything
+  the dead host never acknowledged, with the same sequence number.
+- **Exactly once:** the host records the last (writer, seq) applied for each
+  logical PE and the backup gets it with every write. A resent write the backup
+  already had is answered from that record and not applied again.
+- **Ready for the next failure:** after promotion, every survivor copies the
+  memory it serves to its new buddy. Only up to the highest allocated block is
+  sent, not the whole 64 MB heap.
+- **No overtaking:** while a failover is in progress, new requests wait until
+  the resends have gone out, so a new write can't overtake an older resent one.
+- **Not replicated:** plain C stores into a PE's own heap (the library never
+  sees them; call `pgas_backup(ptr, n)`), and data written by broadcast or
+  reductions.
+- **Split brain:** a PE that's cut off from most of the group (`ISOLATED`) refuses
+  writes, so a replaced host can't keep taking them. That's the lease idea from
+  the design doc, built on the existing quorum rule. An exact half split still
+  leaves both halves running.
+
+New API: `pgas_replication()`, `pgas_host_of(pe)`, `pgas_backup(ptr, n)`.
+Test: `examples/buddy.cpp`, `make test-replica`.
+
+### Results (one laptop, loopback)
+
+`buddy`: the victim PE holds a table and a counter. All others `fetch_add` to
+the counter in a loop, and the victim kills itself mid-run (`kill -9`).
+
+| Test | Runs | Result |
+| --- | ---: | --- |
+| sync, 3 and 4 PEs, 6 victim/PE-count combinations, kill at 130-400 ms | 60 | **60 pass**: counter = acknowledged fetch_adds exactly, table read back from the backup |
+| async, same 6 combinations | 60 | **60 pass** |
+| sync, 4 PEs, victim 3, with logging | 15 | 15 pass. Resends in 14 runs; in 8 runs the new host **dropped 13 duplicates** in total that would otherwise have been counted twice |
+| `make test` with `PGAS_REPLICATE=sync` and `async` | | **pass**: replication doesn't change normal behaviour, including the kill/freeze tests |
+| `make test` with replication off | | **pass**: nothing changed for the default |
+| PGAS-gRPC, `buddy`, sync, 4 PEs | 3 | **3 pass** |
+
+Sample output (3 PEs, PE 2 killed):
+
+    pgas PE 0: PE 2 died, serving its memory from our backup
+    pgas PE 1: copied 1 heap(s), 0.6 KB each, to new buddy PE 0 (0.0 ms)
+    pgas PE 0: copied 2 heap(s), 0.6 KB each, to new buddy PE 1 (0.0 ms)
+    PE 2's memory is now served by PE 0
+    counter 6000, acknowledged fetch_adds 6000, failed 0: ok, none lost or doubled
+    table rows read back from the backup: 3 of 3
+
+Cost: 3 PEs on one laptop, median of 3 runs. Raw data in `results/replication/`.
+
+| | off | async | sync | sync / off |
+| --- | ---: | ---: | ---: | ---: |
+| put 8 B, p50 | 25.2 us | 35.5 us | 47.5 us | 1.9x |
+| put 1 MB, p50 | 168 us | 300 us | 379 us | 2.3x |
+| get 8 B, p50 | 25.3 us | 25.5 us | 25.9 us | 1.0x |
+| atomic 8 B, p50 | 24.6 us | 33.2 us | 46.8 us | 1.9x |
+| 1 MB put bandwidth | 11,655 MB/s | 4,222 MB/s | 4,240 MB/s | 0.36x |
+| 8 B puts, quiet each | 38.4k/s | 29.0k/s | 20.9k/s | 0.54x |
+| barrier | 43.8 us | 43.0 us | 43.1 us | 1.0x |
+| contended fetch_add | 90.5k/s | 73.6k/s | 47.6k/s | 0.53x |
+| lock + unlock | 27.9k/s | 22.9k/s | 12.8k/s | 0.46x |
+
+**For the report:**
+
+- **sync costs one extra hop per write:** writer → host → buddy → host → writer.
+  Puts and atomics take about 1.9x as long. Reads and barriers cost nothing extra,
+  because they don't change memory. The design doc predicted "roughly double the
+  network writes", and that's what we see.
+- **Bandwidth drops to about a third:** every byte crosses the network twice, and
+  on one laptop all three processes share the same memory bandwidth. Across
+  machines, expect closer to half.
+- **async never lost anything in 60 kill tests,** and that's expected: the host
+  sends the copy to the buddy *before* it replies to the writer, and after
+  `kill -9` the operating system still delivers what is already in the socket
+  buffers. async only loses acknowledged writes when a whole machine or the
+  network fails. A process crash doesn't. That's the trade-off to explain:
+  async protects against process crashes almost for free in our tests, sync also
+  protects against machine crashes.
+- **Exactly-once matters:** 13 resent `fetch_add`s in 15 runs had already reached
+  the backup. Without the (writer, seq) record they would have been counted twice.
+- **Remaining limits:** a host and its buddy dying at the same time (before the
+  re-copy) loses that memory, there's one backup per PE, and new PEs still
+  can't join.
+- **Not measured yet:** the same tests across the two laptops (4 PEs, kill one of
+  A's PEs), and how long the full copy takes for a big heap over Ethernet.
+
+## Demo trace (`PGAS_TRACE=1`)
+
+The first two-laptop runs passed, but the output only showed the end result
+(`pe 1 read "..."`), so it wasn't clear what moved where. `PGAS_DEBUG=1` existed
+but printed raw lines (`[pe 0] -> 1 PUT off=64 len=8`) mixed with heartbeats.
+Added a plain-words trace on 2026-12-11.
+
+Each line: `[PE <n> <thread> <ms since start>]` and what happened. `app` = the
+user's program, `net` = the library thread that applies incoming messages,
+`hb` = heartbeats. `->` sent, `<-` received, `**` an event (death, takeover,
+duplicate dropped). Written as one `write()` per line so lines from different
+threads don't mix.
+
+What it shows, per feature:
+
+| Feature | What the trace shows |
+| --- | --- |
+| one-sided put | `put ... -> PE 1` on PE 0's `app`, then `<- PUT from PE 0 ... Our program was not involved` on PE 1's `net`, ACK back |
+| fence / quiet | fence sends nothing (one ordered connection); quiet says how many puts it waits for |
+| flag wait | `wait_until` on the consumer, and when the other PE's put satisfied it |
+| atomics | `<- ATOMIC fetch_add(+1) from PE 1 at offset 64: 3 -> 4` on the owner |
+| race | get + put from two PEs interleaving on the same counter (the lost update) |
+| barrier | each round: `tell PE x we're here, wait for PE y`, no leader |
+| malloc | the offset, the same on every PE |
+| failure | `** PE 2 is dead`, the dead-set messages, `all survivors agree ... epoch 0 -> 1` |
+| replication | `-> copy to buddy`, `<- backup copy ... kept in case PE 2 dies`, ACK held until the buddy confirms |
+| failover | `** PE 2 died, serving its memory from our backup`, `** resending`, `** ... backup already had, not applied again` |
+
+Changed for it: `prodcons` consumers now use `pgas_int64_wait_until` instead of
+spinning on plain loads, which the library can't see. Same behaviour, but now
+traced. Trace off (the default) costs one `if` per call. `make test` and
+`make test-replica` still pass, and the trace works on PGAS-gRPC too.
+
+### Demo commands for the two laptops
+
+Same `hosts`/`hosts4` as Setup 2, B first. Start all PEs within 15 s (use
+`PGAS_STARTUP_TIMEOUT=60` for 4).
+
+    # 1. one-sided put (2 PEs)
+    PGAS_TRACE=1 PGAS_PE=0 PGAS_HOSTFILE=hosts ./build/prodcons      # B
+    PGAS_TRACE=1 PGAS_PE=1 PGAS_HOSTFILE=hosts ./build/prodcons      # A
+
+    # 2. lost update vs atomic, small count (2 PEs)
+    PGAS_TRACE=1 PGAS_PE=<n> PGAS_HOSTFILE=hosts ./build/counter 3
+
+    # 3. failover with buddy replication (4 PEs, PE 3 on A dies after 5 ms)
+    PGAS_REPLICATE=sync PGAS_TRACE=1 PGAS_STARTUP_TIMEOUT=60 PGAS_PE=<n> PGAS_HOSTFILE=hosts4 ./build/buddy 30 3 5
+
+Each laptop only prints its own PEs' lines. Put the two terminals side by side:
+PE 0's `put ... -> PE 1` on B and PE 1's `<- PUT from PE 0` on A.
+
+## Results so far
+
+| Test | Command | Result |
+| --- | --- | --- |
+| 1 | `prodcons` | **pass**. PE 0 (B) put a record into PE 1 (A), A never called receive |
+| 2 | `test_core` | **pass** on both PEs (puts, gets, ~200 atomics, 49 barriers) |
+| 3 | `test_sync` | failed twice: 60 s timeout (finding 7), then heartbeat loss on the hotspot (finding 8). Next try: `PGAS_HB_MS=1000 PGAS_HB_MISS=10` |
+| 4-9 | `test_c_api`, `pi`, `mixed.sh`, `heat` | not run yet |
+| | benchmarks across laptops | not run yet |
+
+Over the router (Setup 2), 4 PEs (B: PE 0-1, A: PE 2-3) unless noted:
+
+| Test | Command | Result |
+| --- | --- | --- |
+| 10 | `prodcons` (2 PEs) | **pass**. PE 0 (B) wrote the record into PE 1 (A), checksum 3633, no receive call |
+| 11 | `counter 2000` | expected 8000, get + put **4138** (about half the updates lost, as designed), fetch_add **8000** at **7,440 ops/s** |
+| 12 | `kvtable` | **pass**, 4000 keys, 0 errors. put 4,484 ops/s, get 16,797 ops/s |
+| 13 | `failover 200 2 kill` | **pass**. PE 2 killed itself at round 10. PE 0 noticed in 2 ms, PE 3 in 3 ms, `epoch 1, 3 alive`, both finished 200 rounds |
+
+Only PE 0 prints in `counter` and `kvtable`; the others exit quietly.
+
+**For the report:**
+
+- **Network cost of a blocking atomic:** contended `fetch_add` with 4 PEs was
+  106k ops/s on one laptop (REPORT §4) and 7.4k ops/s across the cable, about
+  14x slower. Each call is a full round trip to PE 0.
+- **kvtable get is about 3.7x faster than put:** a put is a compare-and-swap to
+  claim the slot, take the lock, put the value, release the lock (about 4 round
+  trips). A get is usually one `pgas_get`.
+- **Failure detection:** `kill -9` is noticed in 2-3 ms across machines, because
+  the OS closes the socket and the other side sees it straight away. The 800 ms
+  heartbeat timeout only matters when a process hangs but keeps its sockets
+  open (the `stop` variant).
+
+`test_core` prints `pgas_malloc: heap is full, raise PGAS_HEAP_SIZE` during the run.
+That's expected: the test asks for a huge block on purpose to check that the error
+is returned (`tests/test_core.cpp:258`).
+
+## Checklist for the next session (router)
+
+1. Both laptops' Ethernet adapters in LAN ports on the router. Wi-Fi first in the service order.
+2. `ipconfig getifaddr en6` (A) / `en5` (B). Check they are still `.102` / `.103`; DHCP can change them.
+3. `ping` both ways from Terminal.app.
+4. Same commit on both, `make clean && make`.
+5. Same `hosts` / `hosts4` on both, B first.
+6. `echo "[$PGAS_KEY]"` on both: empty on both, or the same.
+7. `lsof -nP -iTCP:25000-25001` on both: nothing should be listening.
+8. 4-PE runs: add `PGAS_STARTUP_TIMEOUT=60`.
+9. For PGAS-gRPC: `make grpc` on both laptops and run `./build/grpc/...` on all PEs. A TCP PE and a gRPC PE can't talk to each other.
+10. Since the replication change, `VERSION` is 3: both laptops on the same commit, rebuilt. For the failover demo, set the same `PGAS_REPLICATE=sync` on every PE.
+
+## Checklist for the next session (hotspot)
+
+1. Both laptops on the hotspot. `ifconfig en0 | grep "inet6 fe80"` on each.
+2. `ping6 -c 3 <other>%en0` from B to A. A to B may fail because of B's firewall, that's fine.
+3. Same commit on both (`git log -1 --oneline`), then `make clean && make`.
+4. Write `hosts` / `hosts4` with B first, the same on both laptops.
+5. `export` the variables above in every terminal.
+6. Start A first, then B.
+7. Afterwards: `pkill -f build/`, turn the firewall back on, go back to normal Wi-Fi.

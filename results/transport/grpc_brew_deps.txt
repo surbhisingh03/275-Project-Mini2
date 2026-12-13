@@ -1,0 +1,13 @@
+Warning: `brew deps` is not the actual runtime dependencies because --tree was passed!
+This means dependencies may differ from a formula's declared dependencies.
+Hide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).
+grpc
+├── abseil
+├── c-ares
+├── openssl@4
+│   └── ca-certificates
+├── protobuf
+│   └── abseil
+└── re2
+    └── abseil
+

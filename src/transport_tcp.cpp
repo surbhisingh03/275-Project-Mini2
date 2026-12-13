@@ -34,7 +34,7 @@ struct Hello {
     uint32_t magic, version;
     uint32_t pe, n;
     uint64_t heap_size, key;
-    uint32_t ok, pad;
+    uint32_t ok, rep_mode;
 };
 
 static Peer *peers = new Peer[MAX_PES];
@@ -87,12 +87,13 @@ static Hello my_hello() {
     h.heap_size = g.heap_size;
     h.key = g.key;
     h.ok = 1;
+    h.rep_mode = g.rep_mode;
     return h;
 }
 
 static bool hello_matches(const Hello &h) {
     return h.magic == MAGIC && h.version == (uint32_t)VERSION && h.n == (uint32_t)g.n &&
-           h.heap_size == g.heap_size && h.key == g.key;
+           h.heap_size == g.heap_size && h.key == g.key && h.rep_mode == (uint32_t)g.rep_mode;
 }
 
 static void add_peer(int pe, int fd) {
@@ -151,7 +152,7 @@ static bool dial(int pe, double deadline) {
             if (h.magic != MAGIC)
                 fprintf(stderr, "pgas PE %d: port %d is used by some other program\n", g.me, g.port[pe]);
             else
-                fprintf(stderr, "pgas PE %d: PE %d refused us (different key, heap size, hostfile or version)\n",
+                fprintf(stderr, "pgas PE %d: PE %d refused us (different key, heap size, hostfile, PGAS_REPLICATE or version)\n",
                         g.me, pe);
             close(fd);
             return false;
@@ -266,6 +267,7 @@ static bool read_peer(int pe) {
 }
 
 static void progress_loop() {
+    trace_who = "net";
     while (!stop) {
         std::vector<struct pollfd> fds;
         std::vector<int> who;

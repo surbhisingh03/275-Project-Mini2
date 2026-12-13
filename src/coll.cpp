@@ -71,12 +71,25 @@ extern "C" int pgas_barrier_all(void) {
     int i = std::find(live.begin(), live.end(), g.me) - live.begin();
     std::vector<char> tmp;
     int round = 0;
+    double t = pgas_wtime();
+    unsigned long long num = g.barriers + 1;    // the same on every PE
+    if (tracing())
+        trace("barrier %llu: %d PEs, our puts are all confirmed. No leader: %d round(s) of signals", num, n,
+              n > 1 ? 64 - __builtin_clzll(n - 1) : 0);
     for (int d = 1; d < n; d *= 2) {
+        if (tracing())
+            trace("barrier %llu round %d: tell PE %d we're here, wait for PE %d", num, round,
+                  live[(i + d) % n], live[(i - d + n) % n]);
         coll_send(live[(i + d) % n], seq, round, NULL, 0);
         err = coll_recv(live[(i - d + n) % n], seq, round, tmp);
-        if (err) return set_error(err);
+        if (err) {
+            if (tracing()) trace("barrier %llu: %s", num, pgas_errmsg(err));
+            return set_error(err);
+        }
         round++;
     }
+    if (tracing())
+        trace("barrier %llu: everyone arrived (%.3f ms)", num, (pgas_wtime() - t) * 1000);
     g.barriers++;
     return set_error(PGAS_OK);
 }
@@ -113,6 +126,9 @@ extern "C" int pgas_broadcast(void *dest, const void *src, size_t nbytes, int ro
     if (!pgas_is_alive(root)) return set_error(PGAS_ERR_PEER_DEAD);
 
     if (g.me == root) {
+        if (tracing())
+            trace("broadcast: sending %zu bytes %s to the other %zu PE(s)", nbytes, preview(src, nbytes).c_str(),
+                  live.size() - 1);
         for (int pe : live)
             if (pe != root) coll_send(pe, seq, 0, src, nbytes);
         if (nbytes) memmove(dest, src, nbytes);
@@ -122,32 +138,37 @@ extern "C" int pgas_broadcast(void *dest, const void *src, size_t nbytes, int ro
     err = coll_recv(root, seq, 0, buf);
     if (!err && buf.size() != nbytes) err = PGAS_ERR_MISMATCH;
     if (!err && nbytes) memcpy(dest, buf.data(), nbytes);
+    if (tracing() && !err)
+        trace("broadcast: got %zu bytes %s from PE %d", nbytes, preview(dest, nbytes).c_str(), root);
     return set_error(err);
 }
 
 // All PEs combine the values in the same order, so doubles come out identical.
 template <class T, class F>
-static int reduce(T *dest, const T *src, int nelems, F combine) {
+static int reduce(const char *name, T *dest, const T *src, int nelems, F combine) {
     if (nelems < 0 || !dest || !src || nelems * sizeof(T) > MAX_MSG) return set_error(PGAS_ERR_ARG);
     std::vector<std::vector<char>> all;
+    if (tracing()) trace("%s: sending our %d value(s) to every PE, each PE combines them itself", name, nelems);
     int err = exchange(src, nelems * sizeof(T), all);
     if (err) return set_error(err);
     for (size_t p = 0; p < all.size(); p++) {
         const T *v = (const T *)all[p].data();
         for (int i = 0; i < nelems; i++) dest[i] = p == 0 ? v[i] : combine(dest[i], v[i]);
     }
+    if (tracing() && nelems > 0)
+        trace("%s: combined %zu PEs' values, first result %s", name, all.size(), std::to_string(dest[0]).c_str());
     return set_error(PGAS_OK);
 }
 
 extern "C" int pgas_int64_sum_to_all(int64_t *dest, const int64_t *src, int n) {
-    return reduce(dest, src, n, [](int64_t a, int64_t b) { return a + b; });
+    return reduce("sum_to_all", dest, src, n, [](int64_t a, int64_t b) { return a + b; });
 }
 extern "C" int pgas_int64_min_to_all(int64_t *dest, const int64_t *src, int n) {
-    return reduce(dest, src, n, [](int64_t a, int64_t b) { return a < b ? a : b; });
+    return reduce("min_to_all", dest, src, n, [](int64_t a, int64_t b) { return a < b ? a : b; });
 }
 extern "C" int pgas_int64_max_to_all(int64_t *dest, const int64_t *src, int n) {
-    return reduce(dest, src, n, [](int64_t a, int64_t b) { return a > b ? a : b; });
+    return reduce("max_to_all", dest, src, n, [](int64_t a, int64_t b) { return a > b ? a : b; });
 }
 extern "C" int pgas_double_sum_to_all(double *dest, const double *src, int n) {
-    return reduce(dest, src, n, [](double a, double b) { return a + b; });
+    return reduce("double_sum_to_all", dest, src, n, [](double a, double b) { return a + b; });
 }

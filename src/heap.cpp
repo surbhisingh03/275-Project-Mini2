@@ -42,7 +42,10 @@ extern "C" void *pgas_malloc(size_t size) {
         pos = b.first + b.second;
     }
     bool fits = pos + need <= g.heap_size;
-    if (fits) memset(g.heap + pos, 0, need);
+    if (fits) {
+        memset(g.heap + pos, 0, need);
+        if (g.rep_mode) replica_clear(pos, need);
+    }
 
     int err = check_same(history * 31 + size);
     if (!err && !fits) {
@@ -52,6 +55,10 @@ extern "C" void *pgas_malloc(size_t size) {
     set_error(err);
     if (err || size == 0) return NULL;
     blocks[pos] = need;
+    if (tracing())
+        trace("pgas_malloc(%zu) -> offset %llu. Every PE got the same offset (checked: all made the same calls)", size,
+              (unsigned long long)pos);
+    if (pos + need > g.heap_hw) g.heap_hw = pos + need;     // how much a full copy has to send
     return g.heap + pos;
 }
 
@@ -65,6 +72,7 @@ extern "C" int pgas_free(void *ptr) {
     int err = pgas_barrier_all();
     if (!err) err = check_same(history * 31 + off + 1);
     if (!err) blocks.erase(off);
+    if (tracing() && !err) trace("pgas_free(offset %llu) on every PE", (unsigned long long)off);
     return set_error(err);
 }
 
