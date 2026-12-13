@@ -50,7 +50,8 @@ int main() {
         pgas_quiet();
         std::printf("pe 0 published the record to %d peer(s)\n", np - 1);
     } else {
-        while (pgas_int64_load(flag) == 0) std::this_thread::yield();
+        // spin on our own memory until PE 0's put of the flag lands in it
+        if (pgas_int64_wait_until(flag, PGAS_NE, 0) != PGAS_OK) return 1;
         int64_t got = sum_bytes(rec->text, N);
         if (got != rec->checksum) {
             std::fprintf(stderr, "pe %d saw the flag before a consistent record\n", me);

@@ -1,0 +1,21 @@
+syntax = "proto3";
+package pgasrpc;
+
+// same fields as struct Msg in src/internal.h
+message Packet {
+  uint32 op = 1;
+  uint32 src = 2;
+  uint32 epoch = 3;
+  int32 code = 4;
+  uint64 seq = 5;
+  uint64 offset = 6;
+  sint64 a = 7;
+  sint64 b = 8;
+  bytes data = 9;
+  uint32 target = 10;   // logical PE whose memory it is for (replication)
+}
+
+// one stream per pair of PEs, the lower PE opens it
+service Pgas {
+  rpc Connect(stream Packet) returns (stream Packet);
+}

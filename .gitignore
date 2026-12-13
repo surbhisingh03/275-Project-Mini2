@@ -2,3 +2,10 @@ build/
 *.o
 *.dSYM
 .DS_Store
+<<<<<<< Updated upstream
+=======
+__pycache__/
+/hosts
+.vscode/
+hosts4
+>>>>>>> Stashed changes
