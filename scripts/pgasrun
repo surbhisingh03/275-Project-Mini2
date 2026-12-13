@@ -1,149 +1,53 @@
 #!/bin/bash
-# Launch one process per processing element.
+# Run N PEs on this machine: writes a temporary config with N local ports and
+# starts one process per PE. Settings come from PGAS_<KEY> variables, e.g.
 #
-#   scripts/pgasrun -n 4 ./build/test_core
-#   scripts/pgasrun -H hosts --ssh -- ./build/pi
+#   scripts/pgasrun -n 3 ./build/counter atomic 10000
+#   PGAS_REPLICATION=on PGAS_ACK_MODE=async scripts/pgasrun -n 4 ./build/counter atomic 10000 --kill 3@300
 #
-# Without -H, every PE is a local process on 127.0.0.1 with its own port.
-# With -H, the hostfile lists one "host:port" per PE. --ssh runs non-local
-# lines on that host, in this same directory (the path must exist there).
-
+# On several laptops don't use this: start each PE yourself with the shared
+# config (see README).
 set -u
-
 N=0
-HF=""
-SSH=0
-KEEP_HF=0
-
-usage() {
-    echo "usage: pgasrun -n N [command...]" >&2
-    echo "       pgasrun -H hostfile [--ssh] [command...]" >&2
+if [ "${1:-}" = "-n" ]; then
+    N=$2
+    shift 2
+fi
+if [ "$N" -lt 1 ] 2>/dev/null || [ $# -eq 0 ]; then
+    echo "usage: pgasrun -n N program [args...]" >&2
     exit 2
-}
+fi
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        -n)
-            N="$2"
-            shift 2
-            ;;
-        -H|--hostfile)
-            HF="$2"
-            KEEP_HF=1
-            shift 2
-            ;;
-        --ssh)
-            SSH=1
-            shift
-            ;;
-        --)
-            shift
-            break
-            ;;
-        -h|--help)
-            usage
-            ;;
-        *)
-            break
-            ;;
-    esac
+CONF=$(mktemp "${TMPDIR:-/tmp}/pgas-conf.XXXXXX")
+PORT=$((20000 + RANDOM % 20000))
+i=0
+while [ "$i" -lt "$N" ]; do
+    if ! nc -z 127.0.0.1 "$PORT" 2>/dev/null; then   # skip busy ports
+        echo "127.0.0.1:$PORT" >> "$CONF"
+        i=$((i + 1))
+    fi
+    PORT=$((PORT + 1))
 done
-
-if [ $# -eq 0 ]; then
-    usage
-fi
-
-TMP=""
-if [ -z "$HF" ]; then
-    if [ "$N" -lt 1 ] 2>/dev/null; then
-        echo "pgasrun: -n N is required when no hostfile is given" >&2
-        exit 2
-    fi
-    TMP=$(mktemp "${TMPDIR:-/tmp}/pgas-hosts.XXXXXX")
-    HF="$TMP"
-    PORT=$((20000 + (RANDOM % 20000)))
-    i=0
-    while [ "$i" -lt "$N" ]; do
-        # skip ports that some other program is listening on
-        if ! nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
-            echo "127.0.0.1:$PORT" >> "$HF"
-            i=$((i + 1))
-        fi
-        PORT=$((PORT + 1))
-    done
-else
-    if [ ! -f "$HF" ]; then
-        echo "pgasrun: hostfile not found: $HF" >&2
-        exit 2
-    fi
-    COUNT=0
-    while IFS= read -r line || [ -n "$line" ]; do
-        line=${line%%#*}
-        line=$(printf '%s' "$line" | tr -d '[:space:]')
-        [ -z "$line" ] && continue
-        COUNT=$((COUNT + 1))
-    done < "$HF"
-    if [ "$N" -eq 0 ]; then
-        N=$COUNT
-    fi
-    if [ "$N" -ne "$COUNT" ]; then
-        echo "pgasrun: -n $N but hostfile has $COUNT PEs" >&2
-        exit 2
-    fi
-fi
-
-# same key on every PE, so leftovers from an old run can't join this one
-export PGAS_KEY="${PGAS_KEY:-$$-$RANDOM}"
 
 pids=()
 cleanup() {
-    for pid in "${pids[@]+"${pids[@]}"}"; do
-        kill "$pid" 2>/dev/null || true
-    done
-    if [ -n "$TMP" ]; then
-        rm -f "$TMP"
-    fi
+    for pid in "${pids[@]+"${pids[@]}"}"; do kill -9 "$pid" 2>/dev/null; done
+    rm -f "$CONF"
 }
 trap cleanup INT TERM
 
-myname=$(hostname 2>/dev/null || echo "")
-myname_short=${myname%%.*}
-
-i=0
-while [ "$i" -lt "$N" ]; do
-    if [ "$SSH" -eq 1 ] && [ "$KEEP_HF" -eq 1 ]; then
-        entry=$(awk 'NF && $1 !~ /^#/ {gsub(/#.*/,""); gsub(/[ \t]/,""); if (length($0)) print}' "$HF" | sed -n "$((i + 1))p")
-        host=${entry%:*}
-        case "$host" in
-            127.0.0.1|localhost|"$myname"|"$myname_short")
-                PGAS_PE=$i PGAS_HOSTFILE="$HF" "$@" &
-                pids+=($!)
-                ;;
-            *)
-                qcmd=""
-                for arg in "$@"; do
-                    qcmd="$qcmd $(printf '%q' "$arg")"
-                done
-                ssh -o BatchMode=yes "$host" "cd '$PWD' && PGAS_PE=$i PGAS_HOSTFILE='$HF' PGAS_KEY='$PGAS_KEY' $qcmd" &
-                pids+=($!)
-                ;;
-        esac
-    else
-        PGAS_PE=$i PGAS_HOSTFILE="$HF" "$@" &
-        pids+=($!)
-    fi
-    i=$((i + 1))
+for ((i = 0; i < N; i++)); do
+    PGAS_PE=$i PGAS_CONFIG="$CONF" "$@" &
+    pids+=($!)
 done
 
 fail=0
 for pid in "${pids[@]}"; do
-    if ! wait "$pid"; then
-        fail=1
-    fi
+    wait "$pid"
+    rc=$?
+    # 137 = killed with -9 on purpose by --kill
+    if [ $rc -ne 0 ] && [ $rc -ne 137 ]; then fail=1; fi
 done
-
 trap - INT TERM
-if [ -n "$TMP" ]; then
-    rm -f "$TMP"
-fi
+rm -f "$CONF"
 exit $fail

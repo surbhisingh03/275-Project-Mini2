@@ -1,0 +1,17 @@
+exp,variant,x,metric,value
+P8,ticket,2,locks_per_s,2725.3
+P8,ticket,2,acquire_ms,0.0004
+P8,bakery,2,locks_per_s,1840.2
+P8,bakery,2,acquire_ms,0.6948
+P8,ticket,3,locks_per_s,1711.3
+P8,ticket,3,acquire_ms,1.6299
+P8,bakery,3,locks_per_s,1603.8
+P8,bakery,3,acquire_ms,1.7185
+P8,ticket,4,locks_per_s,1410.6
+P8,ticket,4,acquire_ms,2.5341
+P8,bakery,4,locks_per_s,978.9
+P8,bakery,4,acquire_ms,3.8866
+P8,ticket,6,locks_per_s,1289.4
+P8,ticket,6,acquire_ms,4.5139
+P8,bakery,6,locks_per_s,532.1
+P8,bakery,6,acquire_ms,10.9964

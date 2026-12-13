@@ -1,0 +1,55 @@
+#!/bin/bash
+# Start, on THIS laptop, every PE of CONFIG whose host is one of this laptop's
+# addresses. Run the exact same command on every laptop:
+#
+#   scripts/labrun lab/lab3.conf ./build/counter atomic 10000
+#   scripts/labrun lab/lab4.conf ./build/counter atomic 10000 --kill 3@2000
+#
+# Fault flags (--kill/--cut/--pause PE@MS) only act inside the named PE, so
+# giving them on every laptop is correct.
+set -u
+if [ $# -lt 2 ] || [ ! -f "$1" ]; then
+    echo "usage: labrun CONFIG program [args...]" >&2
+    exit 2
+fi
+CONF=$1
+shift
+MINE=" $(ifconfig | awk '/inet6? /{print $2}' | sed 's/%.*//' | tr '\n' ' ') localhost "
+pes=()
+pe=0
+while IFS= read -r line; do
+    line=${line%%#*}
+    line=$(echo "$line" | tr -d '[:space:]')
+    [ -z "$line" ] && continue
+    [[ "$line" == *=* ]] && continue
+    host=${line%:*}
+    host=${host#[}
+    host=${host%]}
+    if [[ "$MINE" == *" $host "* ]]; then pes+=("$pe"); fi
+    pe=$((pe + 1))
+done < "$CONF"
+
+if [ ${#pes[@]} -eq 0 ]; then
+    echo "labrun: no PE of $CONF is on this laptop (my IPv4: $(ifconfig | awk '/inet /{print $2}' | grep -v 127.0.0.1 | tr '\n' ' '))" >&2
+    echo "        fix the IPs in $CONF to match ifconfig" >&2
+    exit 2
+fi
+echo "labrun: this laptop runs PE ${pes[*]} of $pe ($CONF)" >&2
+
+pids=()
+trap 'for p in "${pids[@]}"; do kill -9 "$p" 2>/dev/null; done' INT TERM
+for p in "${pes[@]}"; do
+    PGAS_PE=$p PGAS_CONFIG="$CONF" "$@" &
+    pids+=($!)
+done
+rc=0
+for i in "${!pids[@]}"; do
+    wait "${pids[$i]}"
+    r=$?
+    # 137 = killed on purpose (--kill), 3 = the program says it was the victim
+    if [ $r -ne 0 ] && [ $r -ne 137 ] && [ $r -ne 3 ]; then
+        echo "labrun: PE ${pes[$i]} exited with $r" >&2
+        rc=$r
+    fi
+done
+exit $rc

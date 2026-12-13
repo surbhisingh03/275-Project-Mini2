@@ -1,160 +1,183 @@
-# Mini 2: Multi-process Shared Memory
+# Mini 2: PGAS with Remote Procedures
 
 Put your name and team here before submitting.
 
 ## 1. What we built
 
-A library that gives processes on different machines a shared heap (PGAS).
-With a cache like Redis, A sends data to a server and B fetches it from there,
-which is two hops, and the server is a single point of failure. Here A writes
-directly into B's memory and B's code doesn't do anything.
+`libpgas` (`.a` and `.so`) is a PGAS library in the style of OpenSHMEM.
+Processes (PEs) on several machines share a symmetric heap. A PE can `put`,
+`get` or run an atomic on another PE's memory without the other program taking
+part. Every remote access is carried as a **remote procedure call over gRPC**
+with protobuf messages; no JSON and no OpenMPI are used. On top of the memory
+model we added:
+- replication,
+- failure detection,
+- a coordinator,
+- majority-based membership changes,
+- zombie fencing,
 
-We focused on keeping it small and on what happens when a process dies.
+so that a job keeps running, with exact data, when a machine dies.
+
+Compare this with a cache server like Redis:
+- With a cache server, A sends data to the server and B fetches it from
+  there: two hops, and the server is a single point of failure.
+- With PGAS, each PE serves its own partition, A writes straight into B's
+  memory in one hop, and a backup takes over if B dies.
+
+The deliverables are the library, 7 test programs covering cases C1–C12
+(`make test`, 25 checks), and 2 benchmark programs covering experiments
+P1–P10 (`make bench`). [IMPLEMENTATION.md](IMPLEMENTATION.md) explains each
+mechanism and each demo scenario in detail.
 
 ## 2. Design
 
-**Heap.** Each process (PE) has a 64 MB heap. All PEs call `pgas_malloc` in the
-same order and get the same offset. An address is (PE, offset), since pointers
-mean nothing on another machine. We compare a hash of the malloc/free calls on
-all PEs to catch a mismatch.
+**Symmetric heap.**
+- Each PE maps a heap of `heap_size`. `pgas_malloc` is a bump allocator
+  called in the same order everywhere, so it returns the same offset on every
+  PE without any messages.
+- A remote address is (PE, offset).
+- The barrier compares a hash of every PE's malloc/free history, so a program
+  that allocates differently on different PEs gets `PGAS_ERR_HEAP_MISMATCH`
+  instead of silent corruption.
 
-**Put and get.** Each pair of PEs has one TCP connection. A progress thread in
-the library polls all the sockets. When a PUT arrives it copies the data into
-the heap and sends an ACK. Without RDMA hardware there is always some thread
-doing the copy, so the one-sidedness is emulated. It's one-sided for the
-application, not for the CPU.
+**PGAS on top of RPC.**
+- The application sees memory. Underneath, `put`, `get` and the atomics are
+  request/reply messages on one gRPC bidirectional stream per pair of PEs.
+- A reader thread on the owner applies the request to its heap and replies,
+  so the owner's application never calls receive.
+- Laptops have no RDMA, so the operation is one-sided for the program, not
+  for the CPU.
+- We chose a long-lived stream over a unary call per operation for two
+  reasons:
+  - It keeps puts to the same PE in order, which `put` ordering needs.
+  - It avoids setting up a new call for every operation.
 
-**RPC and shared memory.** The shared memory is what the programmer sees. The
-messages (RPC) are how we implement it between machines. The transport is
-four functions, so it can be swapped: `transport_tcp.cpp` or `transport_grpc.cpp`.
+**Consistency.** We use release consistency, as in OpenSHMEM [1, 3]:
 
-**Latency or consistency?** Latency by default. A put returns right away and
-there are no guarantees until a sync point (`quiet`, `barrier`, a lock). This is
-the same idea as release consistency [3]. Waiting for every put to be confirmed
-makes small puts about 7.5x slower (section 4). Ordering to the same PE is
-free, because it's one TCP connection.
+| Construct | Guarantee |
+| --- | --- |
+| plain puts and gets | fast, ordered per target PE, unordered across PEs |
+| `quiet` / `fence` | wait for our writes to be acknowledged |
+| `barrier_all` | `quiet` plus everyone arrives |
+| atomics | linearizable per word, executed at the owner under its partition lock |
 
-**Race conditions.** Normal puts and gets can race, like normal memory.
-`examples/counter` shows it: with get + put most increments get lost if several
-PEs run at once, with `fetch_add` the total is exact. Atomics run on the owner
-of the memory using hardware atomics.
+C2 and C3 show that plain get + put races, exactly like normal memory. C4
+shows the one case where a fence matters: data and flag on *different* PEs.
 
-**Locks.** A lock is a word with the owner's number in it, taken with
-compare-and-swap. In terms of the mutual exclusion phases: `set_lock` is Try
-(retry with a growing delay), `clear_lock` is Exit (wait for our writes to land,
-then release). Lamport's Bakery [5] only needs reads and writes, but a process
-has to read the state of all N others to get in, which would be at least N
-network round trips. With CAS it's one when nobody else wants the lock. The
-downside is that ours isn't fair. If the owner dies the next one takes it over.
+**Locks.**
+- `pgas_set_lock` is a **ticket lock**: one remote `fetch_add` takes a
+  ticket, then the PE polls `now_serving` with bounded backoff. It is FIFO and
+  fair.
+- We compare it with **Lamport's Bakery** [5], which needs only reads and
+  writes. Bakery needs O(N) remote reads to enter and, on PGAS, fences between
+  its writes (C5).
+- The ticket lock survives a dead holder: the owner skips that PE's tickets
+  when it leaves the view.
 
-**Barrier.** Dissemination barrier [4]. log2(N) rounds and no root.
+**Barrier.** A dissemination barrier [4]: ⌈log₂N⌉ rounds, no root.
 
-## 3. When a process dies
+## 3. When a machine dies
 
-We assume processes crash or lose the network, not that they lie, so no
-Byzantine voting.
+We assume crash and omission failures: a process dies, freezes, or loses its
+network. We do not handle Byzantine behaviour.
 
-- **No leader.** Every PE does the same thing, so there's no election and nobody
-  to replace.
-- **Detecting it.** A closed socket, or no message for 800 ms. Any message counts,
-  heartbeats only go out when a link is idle. A shorter timeout finds
-  failures faster but a slow machine could get kicked out by mistake.
-- **Agreeing.** The PE that notices sends its set of dead PEs to the survivors.
-  Everyone merges the sets and passes on anything new. When all survivors have
-  reported the same set, they move to the next epoch. It's closest to gossip, except that
-  with a full mesh we can tell everybody directly. We didn't use Raft because
-  it would put a vote on every write, and the only thing we need to agree on is
-  who is alive.
-- **Quorum.** If a PE loses more than half of the group at once, it assumes it
-  was the one that got cut off and stops. An exact half is allowed to
-  continue, otherwise two PEs could never survive one failure. So a network
-  split right down the middle would leave both halves running.
-- **What the program sees.** The next collective returns `PGAS_ERR_PEER_DEAD` once
-  on each survivor, then they carry on without it.
+| Problem | Mechanism | Standard source |
+| --- | --- | --- |
+| Notice a failure | heartbeats every 200 ms; suspect after `suspect_timeout_ms` silence, or immediately when the gRPC stream closes | heartbeat failure detectors |
+| Who decides? | coordinator = lowest live PE; the next one takes over after a random 50–200 ms backoff | Bully algorithm [6] |
+| Agree on the new membership | PROPOSE / PROMISE / COMMIT, needing a **majority of the original N** | Paxos phases 1–2 [7] |
+| Split brain | a PE that can't reach a majority stops with `NO_QUORUM` | quorum intersection |
+| Old primary wakes up (zombie) | every message carries the view epoch; members reject old epochs → `STALE_EPOCH`; a PE also needs a majority lease to serve, and detects its own pauses | fencing tokens and leases [8, 9] |
+| Keep the data | primary-backup with k = 2, backup on the next live PE; sync or async acknowledgement | primary-backup / chain replication [10] |
+| Take over | promote the backup (`host_of(L)` = first live PE at or after L), copy the partition to a new backup, resend pending requests | |
+| Resends applied twice | `(writer, seq)` on every request; a replicated applied-table returns the saved result | at-most-once RPC |
 
-The dead PE's data is lost, we have no replication. Our plan for it would be
-that PE i+1 keeps a copy of PE i's heap, at the cost of twice the writes. New
-PEs can't join a running job either.
-
-Tested with 3 PEs: after `kill -9` the other two noticed immediately (the socket
-closes). When we froze a PE with SIGSTOP, which keeps its sockets open, they
-noticed after about 780 ms. When it was resumed it stopped by itself.
+**Why this hybrid and not Raft everywhere?** Raft [9] would put a majority
+vote on every write: 2+ round trips and N copies. We use a majority only for
+membership changes, which are rare. A write costs one extra hop with sync
+replication and nothing extra with async. The quorum on membership is what
+makes the cheap data path safe: there is never more than one primary per
+partition in the same epoch.
 
 ## 4. Results
 
-Apple M1, 8 GB, all processes **on one laptop** over loopback. Median of 5 runs, raw
-data in `results/`. TODO: run on two machines with Ethernet.
+All tests pass on one laptop (`make test`: 25/25, run twice in a row). The
+three-laptop runs are next; commands are in the README.
 
-Time for one write to be confirmed, in microseconds (p50):
+**Correctness (Part 2A)**
 
-| Size | raw TCP | pgas put + quiet | through a relay (2 hops) |
-| --- | ---: | ---: | ---: |
-| 8 B | 18 | 24 | 34 |
-| 4 KB | 18 | 23 | 36 |
-| 32 KB | 23 | 30 | 43 |
-| 256 KB | 50 | 66 | 99 |
-| 1 MB | 119 | 164 | 251 |
+| Case | Result |
+| --- | --- |
+| C1 atomic counter, 3 × 10,000 | exactly 30,000 |
+| C2 get + put | ~14,000 of 30,000 updates lost |
+| C3 inventory | CAS: exactly 1,000 sold. Naive: 1,765 sold out of 1,000 |
+| C4 data/flag on different PEs | no fence: 23–29 of 100 rounds stale. Fence: 0 |
+| C5 Bakery | with fences: 0 overlaps. Without: rare (1 in 6 runs locally) |
+| C6 kill the PE holding the counter (sync) | still 30,000; detection 1 ms, longest stall 2 ms; replicas match |
+| C7 same, async | 0 lost in our runs (bound: `async_queue`) |
+| C8 kill the coordinator | PE 1 takes over after a ~140 ms backoff; exact |
+| C9 network cut | majority continues in view 1; the cut PE gets `NO_QUORUM`, later `STALE_EPOCH` |
+| C10 frozen 3 s | wakes up as a zombie, fenced with `STALE_EPOCH` |
+| C11 5 PEs, two kills | still 30,000 after two view changes |
+| C12 misuse | every error code correct; startup errors name the line, PE and port |
 
-We are about 1.3-1.4x raw TCP and the relay is about 1.9-2.1x. The raw TCP number
-for small messages was between 12 and 18 us in different runs, so the exact
-ratio isn't reliable. On a real network the second hop should matter more.
+**Performance (Part 2B, one laptop over loopback; CSVs in `results/local/`)**
 
-| | 2 PEs | 3 PEs | 4 PEs |
-| --- | ---: | ---: | ---: |
-| barrier (us) | 17 | 43 | 54 |
-| fetch_add on one counter (ops/s) | 83k | 88k | 106k |
-| lock + unlock on one lock (ops/s) | 40k | 28k | 27k |
+| Exp | Finding |
+| --- | --- |
+| P1 latency | ~96 µs per put/get/fetch_add up to 32 KB; 420 µs at 1 MB |
+| P2 cost of the library | raw TCP 18 µs, raw TCP via a relay 36 µs, PGAS put 96 µs. The extra hop is one more round trip; the rest of our cost is gRPC + protobuf + threads |
+| P3 chunk size | 1.0 GB/s with 64 KB chunks, 2.2 GB/s with 256 KB–1 MB, 1.95 GB/s with 4 MB |
+| P4 pipelining | blocking 8.8k puts/s → `put_nbi` with 64 in flight 48.7k (5.5×) |
+| P5 scaling | 17k → 26k ops/s from N = 2 to 6; one laptop's cores saturate |
+| P6 hot spot | no difference on one laptop (CPU-bound): needs real machines |
+| P7 replication cost | sync: put latency ×1.4–2, atomic throughput halves (7.8k → 3.9k). Async: ~7% |
+| P8 ticket vs Bakery | ticket 1.5× faster at N = 2, 2.4× at N = 6 (O(1) vs O(N) remote reads) |
+| P9 barrier | 127 µs (N = 2) → 523 µs (N = 8) |
+| P10 failover time | silent failure: detection = `suspect_timeout_ms` (505 / 1003 / 2005 ms); the view change and promotion add < 2 ms. `kill -9`: 1–6 ms, because the closed socket is noticed at once |
 
-2 PEs need one barrier round, 3 and 4 need two. Use `fetch_add` instead of a
-lock where possible.
-
-8 byte puts: 40k/s with a quiet after each one, 308k/s with one quiet at the
-end.
-
-**Scaling.** The heat example doesn't get faster on one laptop:
-
-| PEs | 4M cells total (strong) | 1M cells per PE (weak) |
-| --- | ---: | ---: |
-| 1 | 0.23 s | 0.04 s |
-| 2 | 0.25 s | 0.14 s |
-| 4 | 0.27 s | 0.26 s |
-
-We think it's memory bandwidth. Four separate copies of the program that don't
-communicate at all also slow down from 0.04 to 0.22 s. It has to be tested on
-several machines, where each PE has its own memory.
+**What determines whether PGAS is worth it?**
+- PGAS pays off when processes touch *small pieces of shared state* often:
+  counters, inventories, flags, locks, distributed tables. There a one-sided
+  atomic (one round trip, no receiver code) beats a request to a server that
+  must be written, run and replicated separately.
+- It does not pay off for bulk transfers, where a raw socket is 3–4× cheaper
+  (P2), or for data that one process owns entirely.
+- Sync replication doubles the cost of every write (P7). Choose it for data
+  that must survive a crash, and async for everything else.
 
 ## 5. Dependencies
 
-`libpgas.so` is about 106 KB and only links the C and C++ standard libraries. gRPC
-brings in protobuf, abseil and more. TODO: build the gRPC version and compare
-latency and size.
+gRPC and protobuf (`brew install grpc pkg-config`) and a C++17 compiler.
+Nothing else: no OpenMPI.
 
-## 6. Using it
+## 6. Limits
 
-- **Adopting:** one header, one library, a hostfile. No server to run.
-- **Changing / removing:** the calls are close to OpenSHMEM, so moving to a real
-  one is mostly renaming.
-- **Languages:** C, C++ and Python (ctypes). C and Python can be in the same job.
-- **When is it worth it?** When processes share small, often updated data and can
-  accept that it's lost with its owner. Not when the data has to survive, or
-  processes come and go.
-
-## 7. Limits
-
-- 64 PEs, and every PE connects to every other one
-- little-endian machines only
-- no encryption, the key only stops accidental connections
-- lots of puts without a quiet use memory, because the send queue has no limit
-- if a PE dies while others are inside `pgas_malloc`, the heaps can get out of
-  sync. The next malloc reports it.
+- At most 64 PEs, each connected to every other PE.
+- `pgas_free` only frees the most recent block (stack order).
+- k = 2: if a primary and its backup fail *at the same time*, that partition
+  is lost (`PGAS_ERR_PEER_DOWN`). One failure at a time is fine (C11).
+- A removed PE cannot rejoin; restart the job.
+- An even split (e.g. 2 against 2) stops both halves. That is safe, but
+  unavailable.
+- No encryption or authentication.
 
 ## References
 
 1. OpenSHMEM specification 1.5, 2020. http://www.openshmem.org
-2. Open MPI documentation, OpenSHMEM man pages. https://docs.open-mpi.org
+2. gRPC documentation, bidirectional streaming RPC. https://grpc.io/docs/what-is-grpc/core-concepts/
 3. K. Gharachorloo et al., "Memory Consistency and Event Ordering in Scalable
    Shared-Memory Multiprocessors", ISCA 1990.
 4. D. Hensgen, R. Finkel, U. Manber, "Two Algorithms for Barrier
    Synchronization", Int. Journal of Parallel Programming, 1988.
 5. L. Lamport, "A New Solution of Dijkstra's Concurrent Programming Problem",
    CACM, 1974.
+6. H. Garcia-Molina, "Elections in a Distributed Computing System", IEEE
+   Trans. Computers, 1982.
+7. L. Lamport, "Paxos Made Simple", ACM SIGACT News, 2001.
+8. M. Burrows, "The Chubby Lock Service for Loosely-Coupled Distributed
+   Systems", OSDI 2006.
+9. D. Ongaro, J. Ousterhout, "In Search of an Understandable Consensus
+   Algorithm (Raft)", USENIX ATC 2014.
+10. R. van Renesse, F. Schneider, "Chain Replication for Supporting High
+    Throughput and Availability", OSDI 2004.

@@ -1,4 +1,4 @@
-// shared between the library's .cpp files, not for users
+// Shared between the library's .cpp files, not for users.
 #pragma once
 
 #include "pgas.h"
@@ -13,179 +13,190 @@
 #include <tuple>
 #include <vector>
 
-const uint32_t MAGIC = 0x53414750;      // "PGAS"
-const int VERSION = 3;
-const int MAX_PES = 64;                 // dead PEs are kept in a 64 bit mask
-const size_t CHUNK = 1 << 20;           // big puts/gets are split into 1 MB
-const uint64_t MAX_MSG = 256 << 20;
+const int VERSION = 4;
+const int MAX_PES = 64;     // PE sets are 64-bit masks
 
 enum Op {
-    OP_HELLO, OP_PUT, OP_ACK, OP_GET, OP_GET_REPLY, OP_ATOMIC, OP_ATOMIC_REPLY,
-    OP_COLL, OP_HEARTBEAT, OP_MEMBER, OP_BYE, OP_REPLICA, OP_REPLICA_ACK, OP_COUNT
+    OP_HELLO, OP_HEARTBEAT,
+    OP_PUT, OP_PUT_ACK, OP_GET, OP_GET_REPLY, OP_ATOMIC, OP_ATOMIC_REPLY,
+    OP_COLL,                                    // barrier / exchange rounds
+    OP_SUSPECT, OP_PROPOSE, OP_PROMISE, OP_COMMIT, OP_STALE,   // membership
+    OP_REPLICA, OP_REPLICA_ACK,                 // primary -> backup
+    OP_BYE,
+    OP_COUNT
 };
 
-// PGAS_REPLICATE
-enum RepMode { REP_OFF, REP_ASYNC, REP_SYNC };
+// atomic operations, run by the owner of the memory
+enum AtomicKind { A_FETCH, A_SWAP, A_ADD, A_CSWAP, A_TICKET, A_TRYLOCK, A_UNLOCK };
 
-enum AtomicKind { A_FETCH, A_SET, A_ADD, A_CSWAP };
-
-// Wire header, sent as is. 56 bytes with no padding, little endian only.
+// One message. Turned into a protobuf Packet by the gRPC transport.
 struct Msg {
-    uint32_t magic;
-    uint16_t op;
-    uint16_t src;
-    uint16_t epoch;
-    uint16_t target;    // logical PE whose memory a put/get/atomic is for
-    int32_t code;       // atomic kind in a request, error code in a reply
-    uint64_t seq;       // matches a reply to its request
-    uint64_t offset;    // heap offset (round number for collectives)
-    uint64_t len;       // payload bytes after the header
-    int64_t a, b;       // operands
+    uint32_t op = 0;
+    int32_t src = 0;
+    uint32_t epoch = 0;     // sender's view number, for fencing
+    int32_t lpe = 0;        // partition (logical PE) a memory op is for
+    int32_t code = 0;       // atomic kind in a request, error code in a reply
+    uint64_t seq = 0;       // request id: matches replies, drops duplicates
+    uint64_t offset = 0;    // heap offset
+    uint64_t len = 0;       // payload bytes
+    int64_t a = 0, b = 0;   // operands / results
 };
-static_assert(sizeof(Msg) == 56, "header must not have padding");
 
-// a get or atomic we sent and are waiting on
+// F13 settings, from the config file (or PGAS_<KEY> environment variables)
+struct Config {
+    std::vector<std::string> host;
+    std::vector<int> port;
+    size_t heap_size = 64 << 20;
+    bool replication = false;
+    bool sync = true;               // ack_mode
+    int max_inflight = 64;
+    int heartbeat_ms = 200;
+    int suspect_ms = 1000;          // suspect_timeout_ms
+    int rpc_timeout_ms = 500;
+    size_t chunk = 1 << 20;         // chunk_size
+    int startup_ms = 30000;
+    int op_timeout_ms = 30000;
+    int async_queue = 1024;
+    int trace = 0;
+};
+
+// a remote put/get/atomic we sent and haven't had the answer to
 struct Request {
-    int pe = 0;             // process it was sent to
-    int lpe = 0;            // logical PE whose memory it reads
-    Msg msg{};              // kept so it can be resent after a failover
-    char *dest = nullptr;
-    uint64_t len = 0;
+    int lpe = 0;                // partition it is for
+    int host = 0;               // PE it was sent to
+    Msg msg;                    // kept to resend
+    std::vector<char> data;     // put payload, kept to resend
+    char *dest = nullptr;       // get: where the reply goes
     bool nbi = false;
     bool done = false;
     int err = 0;
-    int64_t value = 0;
+    int64_t value = 0, value2 = 0;
+    int64_t sent_ms = 0;
 };
 
-// with replication on, a put is kept until it is acknowledged, so it can be
-// resent to the new host if the old one dies first
-struct PendingPut {
-    int pe = 0, lpe = 0;
-    uint64_t offset = 0;
-    std::vector<char> data;
-};
-
-// epoch, collective number, round, sender
-typedef std::tuple<uint32_t, uint64_t, uint64_t, int> CollKey;
+typedef std::tuple<uint32_t, uint64_t, uint64_t, int> CollKey;     // epoch, seq, round, sender
 
 struct State {
-    int me = -1, n = 0;
-    std::vector<std::string> host;
-    std::vector<int> port;
-    uint64_t key = 0;
-    std::atomic<bool> ready{false};
-    std::atomic<bool> stopping{false};
-    bool debug = false;
-    int trace = 0;                      // PGAS_TRACE: 1 = explain every step, 2 = also heartbeats
-    double t0 = 0;                      // pgas_init time, for trace timestamps
-    double start_timeout = 15, timeout = 15;    // seconds
-    int hb_ms = 200, hb_miss = 4;
+    Config c;
+    int me = -1, n = 0, majority = 1;
+    std::atomic<bool> ready{false}, stopping{false};
+    double t0 = 0;
 
     char *heap = nullptr;
     size_t heap_size = 0;
-    std::atomic<uint64_t> heap_hw{0};   // end of the highest block ever allocated
-    int rep_mode = REP_OFF;
+    std::atomic<uint64_t> heap_hw{0};       // highest offset ever allocated
 
-    // One lock and one condition variable for everything below.
-    // Never call send_msg() while holding mu.
+    // One lock for everything below. Never call send_msg while holding it.
     std::mutex mu;
     std::condition_variable cv;
 
     uint64_t next_seq = 1;
     std::map<uint64_t, Request> requests;
-    long inflight[MAX_PES] = {0};       // un-acked puts + nbi gets per target
-    int put_error = 0;
-    std::map<uint64_t, PendingPut> pending;     // replication only, by seq
-    long rep_local = 0;                 // our own writes the buddy hasn't confirmed (sync)
+    int inflight[MAX_PES] = {0};            // unacknowledged put_nbi per host
+    int nbi_error = 0;
+    long rep_local = 0;                     // our own writes waiting for the backup (sync)
+    uint64_t resends = 0;
 
     std::map<CollKey, std::vector<char>> inbox;
     uint64_t coll_seq = 0;
+    uint32_t coll_epoch = 0;
+    uint64_t barriers = 0;
+    uint64_t heap_hash = 7;                 // hash of our malloc/free calls
 
-    uint64_t dead = 0;                  // bit i set = PE i is dead
-    uint64_t left = 0;                  // PEs that called finalize
-    uint64_t reported[MAX_PES] = {0};   // dead mask each PE last told us
-    uint32_t epoch = 0;                 // number of deaths all survivors agreed on
-    uint32_t coll_epoch = 0;            // epoch our collectives are using
-    bool isolated = false;
-    uint64_t agreed_dead = 0;           // dead set of the last agreement
-    bool agreed_new = false;            // replication hasn't handled it yet
-    uint64_t routed_dead = 0;           // dead set our routing and resends are up to date with
+    // membership (member.cpp)
+    uint32_t epoch = 0;                     // current view
+    uint64_t live = 0;                      // members of the current view
+    uint64_t suspected = 0;                 // members we or others suspect
+    uint64_t my_suspects = 0;               // members WE can't reach (quorum check)
+    uint64_t left = 0;                      // said BYE
+    uint32_t promised = 0;                  // highest view we accepted a proposal for
+    bool no_quorum = false;
+    bool fenced = false;
+    uint64_t routed_live = 0;               // view our routing/resends are up to date with
+    uint32_t routed_epoch = 0;
+    bool lease_ever = false;
+    int64_t resume_ms = 0;                  // after a pause (SIGSTOP), lease needs fresh echoes
 
-    std::atomic<int64_t> last_seen[MAX_PES];
-    std::atomic<int64_t> last_sent[MAX_PES];
+    std::atomic<int64_t> last_seen[MAX_PES];    // when we last heard from them (our clock)
+    std::atomic<int64_t> echo[MAX_PES];         // our heartbeat time they last echoed back
+    std::atomic<int64_t> their_hb[MAX_PES];     // their heartbeat time, echoed in ours
+    std::atomic<bool> cut{false};               // simulated network cut (SIGUSR1)
 
-    std::atomic<uint64_t> puts{0}, gets{0}, atomics{0}, barriers{0};
-    std::atomic<uint64_t> put_bytes{0}, get_bytes{0};
+    pgas_failover_t failover{};
+    bool have_failover = false;
+    int64_t t_suspect = 0, t_last_heard = 0, t_commit = 0;
 };
 
 extern State &g;
 
 inline uint64_t bit(int pe) { return 1ull << pe; }
 inline int count_bits(uint64_t x) { return __builtin_popcountll(x); }
+inline int lowest(uint64_t mask) { return mask ? __builtin_ctzll(mask) : -1; }
 
 inline int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// wait on g.cv, false if it timed out
+// wait on g.cv until cond() or ms pass; false on timeout
 template <class F>
-bool wait_for(std::unique_lock<std::mutex> &lk, F cond) {
-    return g.cv.wait_for(lk, std::chrono::duration<double>(g.timeout), cond);
+bool wait_ms(std::unique_lock<std::mutex> &lk, int ms, F cond) {
+    return g.cv.wait_for(lk, std::chrono::milliseconds(ms), cond);
 }
 
-inline bool in_heap(uint64_t offset, uint64_t len) {
-    return offset <= g.heap_size && len <= g.heap_size - offset;
-}
-
-// demo trace (message.cpp). trace_who names the thread: "app" is the user's
-// program, "net" the library thread that applies incoming messages, "hb" heartbeats.
+// trace.cpp. trace_who names the thread: "app" = the user's program,
+// "net" = applies incoming messages, "hb" = heartbeats and membership.
 extern thread_local const char *trace_who;
 void trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     // always printed
-std::string preview(const void *data, size_t len);      // "value 42" or "\"some text\""
+int fail(int err, const char *fmt, ...) __attribute__((format(printf, 2, 3)));  // set + explain an error
+int set_error(int err);
+std::string preview(const void *data, size_t len);
 std::string atomic_name(int kind, int64_t a, int64_t b);
 std::string pe_set(uint64_t mask);
-inline bool tracing(int level = 1) { return g.trace >= level; }
+inline bool tracing(int level = 1) { return g.c.trace >= level; }
+
+// config.cpp
+int load_config(const char *path, Config &c);
+int pick_rank(const Config &c, int *me);
 
 // message.cpp
 Msg new_msg(int op);
 void send_msg(int pe, Msg m, const void *data = nullptr, size_t len = 0);
-void handle_msg(int src, const Msg &m, const char *data);   // called by the transport
-void heap_write(uint64_t offset, const void *src, size_t len);
-void heap_write_at(char *base, uint64_t offset, const void *src, size_t len);
+void handle_msg(int src, const Msg &m, const char *data);      // called by the transport
 int64_t do_atomic(int64_t *p, int kind, int64_t a, int64_t b);
-int set_error(int err);
 
 // rma.cpp
-int wait_inflight();
-void resend_after_failover(uint64_t dead);
+void finish_request(int src, const Msg &m, const char *data);
+void after_view_requests(uint64_t removed, uint64_t live, uint32_t epoch);
+void resend_slow_requests(int64_t now);
+int wait_quiet();
+int64_t atomic_op(const void *dest, int kind, int64_t a, int64_t b, int pe, int64_t *value2);
 
-// replica.cpp, buddy replication (PGAS_REPLICATE)
-int host_of(int lpe, uint64_t dead);    // process serving lpe's memory
-bool replica_init();
-void replica_stop();
-void replica_msg(int src, const Msg &m, const char *data);
-int replica_local_write(int lpe, Msg m, const void *data, int64_t *value);
-int replica_local_read(int lpe, uint64_t offset, void *dest, size_t len);
-void replica_clear(uint64_t offset, size_t len);
-void replica_peer_dead(uint64_t fresh);
-void replica_after_agreement();
+// memory.cpp: serving partitions, replication, promotion
+int host_of(int lpe, uint64_t live);
+bool memory_init();
+void memory_stop();
+void memory_msg(int src, const Msg &m, const char *data);
+int memory_local(int lpe, Msg m, const void *data, int64_t *value, int64_t *value2, void *dest);
+void memory_clear(uint64_t offset, size_t len);
+void memory_after_view(uint32_t epoch, uint64_t removed, uint64_t live);
+void memory_drain();
 
 // coll.cpp
 int exchange(const void *mine, size_t len, std::vector<std::vector<char>> &all);
 
 // member.cpp
-void start_heartbeat();
-void stop_heartbeat();
-void mark_dead(uint64_t mask);
-void member_msg(int src, uint64_t mask);
-void check_agreement();                 // call with g.mu held
-void peer_gone(int pe);                 // transport lost the connection
+void member_start();
+void member_stop();
+void member_msg(int src, const Msg &m);
+void peer_gone(int pe);
+bool lease_ok();                // g.mu held
+int wait_lease(std::unique_lock<std::mutex> &lk);   // g.mu held
 inline void saw_peer(int pe) { g.last_seen[pe] = now_ms(); }
 
-// transport_tcp.cpp or transport_grpc.cpp, picked in the Makefile
-bool transport_start();
+// transport_grpc.cpp
+bool transport_start(int *err);
 void transport_send(int pe, const Msg &m, const void *data);
-void transport_close(int pe);
+size_t transport_backlog(int pe);
 void transport_stop();

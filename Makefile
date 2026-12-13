@@ -1,104 +1,61 @@
+# libpgas over gRPC. Needs: brew install grpc pkg-config
 CXX = c++
 CC = cc
-CXXFLAGS = -std=c++17 -O2 -g -Wall -Wextra -Iinclude -fPIC -pthread
+PKGS = grpc++ protobuf
+CXXFLAGS = -std=c++17 -O2 -g -Wall -Wextra -Iinclude -Ibuild/gen -fPIC -pthread `pkg-config --cflags $(PKGS)`
 CFLAGS = -std=c11 -O2 -g -Wall -Wextra -Iinclude
-
-# B is the output folder, TRANSPORT is tcp or grpc. "make grpc" changes both.
+LIBS = -pthread `pkg-config --libs $(PKGS)`
 B = build
-TRANSPORT = tcp
-LIBS = -pthread
 
-OBJS = $(B)/init.o $(B)/heap.o $(B)/message.o $(B)/rma.o $(B)/coll.o $(B)/member.o $(B)/replica.o \
-       $(B)/transport_$(TRANSPORT).o
+SRC = config init trace message transport_grpc heap rma lock coll member memory
+OBJS = $(SRC:%=$(B)/%.o) $(B)/gen/pgas.pb.o $(B)/gen/pgas.grpc.pb.o
 
-PROGS = $(B)/test_core $(B)/test_sync $(B)/test_c_api $(B)/bench $(B)/pi $(B)/prodcons \
-        $(B)/counter $(B)/kvtable $(B)/heat $(B)/failover $(B)/mixed $(B)/buddy
+TESTS = counter inventory msgpass bakery stayalive errors basics
+BENCH = bench relay
+PROGS = $(TESTS:%=$(B)/%) $(BENCH:%=$(B)/%)
 
-all: $(B)/libpgas.a $(B)/libpgas.so $(PROGS) $(B)/baseline
+all: $(B)/libpgas.a $(B)/libpgas.so $(PROGS)
 
-$(B)/%.o: src/%.cpp src/internal.h include/pgas.h
+$(B)/gen/pgas.pb.cc: proto/pgas.proto
+	@mkdir -p $(B)/gen
+	protoc -Iproto --cpp_out=$(B)/gen --grpc_out=$(B)/gen \
+		--plugin=protoc-gen-grpc=`which grpc_cpp_plugin` proto/pgas.proto
+$(B)/gen/pgas.grpc.pb.cc: $(B)/gen/pgas.pb.cc
+
+$(B)/gen/%.o: $(B)/gen/%.cc
+	$(CXX) $(CXXFLAGS) -w -c $< -o $@
+
+$(B)/%.o: src/%.cpp src/internal.h include/pgas.h $(B)/gen/pgas.pb.cc
 	@mkdir -p $(B)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(B)/%.o: tests/%.cpp include/pgas.h
-	@mkdir -p $(B)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(B)/%.o: examples/%.cpp include/pgas.h
-	@mkdir -p $(B)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
-
-$(B)/%.o: tests/%.c include/pgas.h
-	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(B)/%.o: examples/%.c include/pgas.h
-	@mkdir -p $(B)
-	$(CC) $(CFLAGS) -c $< -o $@
-
-$(B)/libpgas.a: $(OBJS) $(PB)
+$(B)/libpgas.a: $(OBJS)
 	rm -f $@
 	ar rcs $@ $^
 
-$(B)/libpgas.so: $(OBJS) $(PB)
+$(B)/libpgas.so: $(OBJS)
 	$(CXX) -shared -o $@ $^ $(LIBS)
 
-$(PROGS): $(B)/%: $(B)/%.o $(B)/libpgas.a
-	$(CXX) -o $@ $< $(B)/libpgas.a $(LIBS)
+# test and benchmark programs only use the C header
+$(B)/%: tests/%.cpp $(B)/libpgas.a tests/common.h include/pgas.h
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -Iinclude -o $@ $< $(B)/libpgas.a $(LIBS)
 
-$(B)/baseline: $(B)/baseline.o
-	$(CXX) -o $@ $<
+$(B)/bench: bench/bench.cpp $(B)/libpgas.a tests/common.h include/pgas.h
+	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -Iinclude -Itests -o $@ $< $(B)/libpgas.a $(LIBS)
 
+$(B)/relay: bench/relay.cpp
+	$(CXX) -std=c++17 -O2 -g -Wall -o $@ $<
+
+# correctness cases C1-C12 on this machine (local processes)
 test: all
-	./scripts/pgasrun -n 2 ./$(B)/test_c_api
-	for n in 1 2 3 4; do \
-		./scripts/pgasrun -n $$n ./$(B)/test_core || exit 1; \
-		./scripts/pgasrun -n $$n ./$(B)/test_sync || exit 1; \
-	done
-	./scripts/pgasrun -n 3 ./$(B)/counter 2000
-	./scripts/pgasrun -n 3 ./$(B)/kvtable
-	./scripts/pgasrun -n 3 ./$(B)/heat 30000 100
-	./scripts/test_fault.sh $(B)
+	./scripts/run_tests.sh
 
-# buddy replication and failover, features 15 and 16
-test-replica: all
-	./scripts/test_buddy.sh $(B)
-
-# C and Python PEs in the same job
-test-python: all
-	./scripts/pgasrun -n 4 ./scripts/mixed.sh
-
-demo: all
-	./scripts/pgasrun -n 4 ./$(B)/prodcons
-	./scripts/pgasrun -n 4 ./$(B)/counter
-	./scripts/pgasrun -n 4 ./$(B)/pi
-
+# performance experiments P1-P10 on this machine, CSVs in results/
 bench: all
-	./scripts/bench.sh
-
-# gRPC version, needs grpc and protobuf (brew install grpc)
-GRPC_PKGS = grpc++ protobuf
-grpc: build/grpc/pgas.pb.cc
-	$(MAKE) all $(GRPC_ARGS)
-
-test-grpc: grpc
-	$(MAKE) test $(GRPC_ARGS)
-
-GRPC_ARGS = B=build/grpc TRANSPORT=grpc \
-	PB="build/grpc/pgas.pb.o build/grpc/pgas.grpc.pb.o" \
-	CXXFLAGS="-std=c++17 -O2 -g -Iinclude -Ibuild/grpc -fPIC -pthread `pkg-config --cflags $(GRPC_PKGS)`" \
-	LIBS="-pthread `pkg-config --libs $(GRPC_PKGS)`"
-
-build/grpc/pgas.pb.cc: proto/pgas.proto
-	@mkdir -p build/grpc
-	protoc -Iproto --cpp_out=build/grpc --grpc_out=build/grpc \
-		--plugin=protoc-gen-grpc=`which grpc_cpp_plugin` proto/pgas.proto
-
-build/grpc/%.pb.o: build/grpc/%.pb.cc
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	./scripts/run_bench.sh
 
 clean:
-	rm -rf build
+	rm -rf $(B)
 
-.PHONY: all test test-replica test-python demo bench grpc test-grpc clean
+.PHONY: all test bench clean
 .SECONDARY:

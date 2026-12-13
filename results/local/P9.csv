@@ -1,0 +1,13 @@
+exp,variant,x,metric,value
+P9,barrier,2,p50_us,126.750
+P9,barrier,2,p99_us,405.750
+P9,barrier,3,p50_us,180.917
+P9,barrier,3,p99_us,361.167
+P9,barrier,4,p50_us,209.667
+P9,barrier,4,p99_us,592.000
+P9,barrier,5,p50_us,337.750
+P9,barrier,5,p99_us,950.208
+P9,barrier,6,p50_us,386.083
+P9,barrier,6,p99_us,1041.792
+P9,barrier,8,p50_us,523.000
+P9,barrier,8,p99_us,1144.916

@@ -527,6 +527,21 @@ spinning on plain loads, which the library can't see. Same behaviour, but now
 traced. Trace off (the default) costs one `if` per call. `make test` and
 `make test-replica` still pass, and the trace works on PGAS-gRPC too.
 
+Found when re-checking after the rebase onto main:
+
+- `PGAS_TRACE=2` shows no heartbeats in `prodcons`, `heat` or `counter`. That's
+  correct: a heartbeat is only sent after 200 ms with nothing else sent to that
+  PE, and those programs never go quiet that long. Any normal message counts as
+  a sign of life. To show heartbeats, use a PE that sleeps, e.g. one that waits
+  1 s before its barrier.
+- The `not applied again` line (duplicate dropped) only shows in some `buddy`
+  runs: 2 of 5 traced runs on one laptop. It needs the victim to die after the
+  backup applied a write but before the ACK got back to the writer. Run the
+  demo two or three times if you want to point at it.
+- Full re-check on the rebased branch: `make test` with REPLICATE off/async/sync,
+  `make test-replica` (8/8), `make test-grpc`, and `test_buddy.sh` on the gRPC
+  build (8/8) all pass.
+
 ### Demo commands for the two laptops
 
 Same `hosts`/`hosts4` as Setup 2, B first. Start all PEs within 15 s (use
@@ -605,3 +620,185 @@ is returned (`tests/test_core.cpp:258`).
 5. `export` the variables above in every terminal.
 6. Start A first, then B.
 7. Afterwards: `pkill -f build/`, turn the firewall back on, go back to normal Wi-Fi.
+
+---
+
+# Plan v2 (branch `plan-v2`): the rebuilt library, 3 laptops
+
+We rebuilt the library to match the new plan: Part 1 features F1–F10 and F13,
+Part 2 cases C1–C12 and experiments P1–P10. Everything else was removed: the
+raw-TCP transport, python, examples, the old tests and the old results. The old
+code is still in the `replication` branch history. The transport is gRPC only.
+README.md has the 3-laptop demo commands (`scripts/labrun` + `lab/*.conf`).
+`make test` gives **25/25, run twice in a row** (one laptop, loopback).
+
+### 14. Startup took 30 s: the lease wait never woke up
+
+**What happened.** Every `pgas_init` took exactly 30 s.
+
+**Why.** Init waits until this PE holds a lease, meaning a majority has echoed
+one of its heartbeats. It waited on a condition variable, but the heartbeat
+handler that records echoes never notified it. So init woke only when the
+startup timeout ran out.
+
+**Fix.** Poll every 5 ms. Startup is now about 234 ms.
+
+**Lesson.** A condition variable wait needs a notify on every path that changes
+the condition.
+
+### 15. "FAILOVER" matched the test script's "FAIL" check
+
+Five tests (C6, C7, C8, C8r, C11) were marked failed even though they had
+passed. The script treated any line containing "FAIL" as a failure, and every
+failover run prints a `FAILOVER (view 1, …)` timing line. The pattern is now
+`FAIL:`.
+
+### 16. Staleness without a fence only shows when data and flag live on different PEs
+
+**Setup.** C4: the producer puts the data, then the flag; the consumer waits for
+the flag, then reads the data.
+
+**When data and flag are on the same PE, nothing goes wrong.** Both puts travel
+on one ordered gRPC stream, so the flag can never overtake the data, fence or
+no fence.
+
+**With `--split`, staleness appears.** The data is on PE 2 and the flag on PE 1,
+with lock-step rounds of 256 KB blocks. Without a fence, 29 of 100 rounds read
+stale data. With `pgas_fence` between the two puts, 0 of 100 were stale.
+
+**Lesson.** Ordering comes from the per-pair stream. A fence is needed exactly
+when two different streams are involved.
+
+### 17. clear_lock on a free lock used to succeed
+
+The UNLOCK check only compared the holder field. Now:
+- if `now_serving >= next_ticket` (the lock is free), or
+- if the holder is not the caller,
+
+the call returns `PGAS_ERR_NOT_OWNER`. This is part of C12.
+
+### 18. P8: the ticket lock beats the Bakery lock, and the gap grows with N
+
+Locally, 200 locks per PE:
+
+| N | ticket locks/s | Bakery locks/s |
+| --- | --- | --- |
+| 2 | 2725 | 1840 |
+| 3 | 1711 | 1604 |
+| 4 | 1411 | 979 |
+| 6 | 1289 | 532 |
+
+- **Ticket lock:** acquiring costs one `fetch_add`, then polling one word.
+- **Bakery lock:** acquiring has to read every other PE's `choosing[]` and
+  `number[]` entries, so it costs O(N) remote gets.
+
+**Measurement note.** We first timed only PE 0's loop, which made the numbers
+noisy. It is now measured barrier to barrier. The lock's polling backoff cap
+was also lowered from 1 ms to 200 µs; with 1 ms, sleep time dominated.
+
+### 19. P10: detection time equals suspect_timeout_ms, but only for a silent failure
+
+| Failure | suspect_timeout_ms | detection | first successful op after failure |
+| --- | --- | --- | --- |
+| `--cut` (sockets stay open) | 500 | 503–513 ms | 504–515 ms |
+| `--cut` | 1000 | 1001–1005 ms | 1003–1007 ms |
+| `--cut` | 2000 | 2003–2008 ms | 2005–2010 ms |
+| `kill -9` | any | 1 ms | 2–6 ms |
+
+- The view change and promotion take 0–1 ms on top of detection. The time is
+  all spent detecting the failure.
+- `kill -9` makes the OS close the socket, so the stream breaks and the PE is
+  suspected at once, whatever the timeout is.
+- The timeout only matters for a hang or a network cut. That is why C9/P10 use
+  `--cut` (drop all messages while keeping the sockets) instead of a kill.
+- The trade-off is that a shorter timeout fails over faster but risks false
+  alarms. F7 checks this: a 0.6 s pause under a 1 s timeout causes no view
+  change.
+
+### 20. P7: what replication costs
+
+The cost shows up on writes only; gets are unaffected. Locally, 3 PEs:
+
+| Mode | put 8 B p50 | put 4 KB p50 | atomic counter (3 PEs) |
+| --- | --- | --- | --- |
+| off | 167 µs | 98 µs | 7785 ops/s |
+| sync | 231 µs | 208 µs | 3860 ops/s |
+| async | 181 µs | 119 µs | 7222 ops/s |
+
+- **Sync** makes each write wait for a second hop (primary → backup → ack), so
+  put latency roughly doubles and atomic throughput halves.
+- **Async** costs almost nothing.
+- In every async kill test so far (C7), the loss was 0. The queue drained
+  before the kill landed. The guarantee is only "lose at most `async_queue`
+  updates".
+
+### 21. P2: what the library costs over a raw socket
+
+Locally, p50 for small messages:
+
+| Path | p50 |
+| --- | --- |
+| raw TCP, direct | ~18 µs |
+| raw TCP through a relay (2 hops) | ~36 µs |
+| PGAS put over gRPC | ~96 µs |
+
+- The extra hop costs about one more round trip, as expected.
+- The rest of the PGAS cost is gRPC, protobuf, the library threads and the
+  request/reply bookkeeping.
+- At 1 MB the gap narrows: 113 µs raw vs 420 µs PGAS.
+
+### 22. P6 on one laptop: no hot spot visible
+
+**Bug.** The first version had PE 0 own the hot counter and also increment it.
+PE 0's own increments are local memory operations, about 5 million per second,
+and they swamped the total.
+
+**Fix.** PE 0 now only serves; the workers are PEs 1..N−1.
+
+**Result.** "All workers on one owner" and "each on its own owner" then give
+about the same rate locally: 16k, 21k, 25k and 26k ops/s for N = 3, 4, 6, 8. On
+one laptop the bottleneck is the CPUs shared by all the processes, not the
+owner. The experiment only means something on the laptops.
+
+### 23. P3, P4, P5, P9 (local)
+
+- **P3:** bandwidth with 64K chunks is 1.0 GB/s, and 2.2 GB/s for 256K and 1M.
+  It drops to 1.95 GB/s for 4M chunks. The best is in the middle: small chunks
+  pay per-message overhead, and large chunks lose pipelining.
+- **P4:**
+
+  | Method | ops/s |
+  | --- | --- |
+  | blocking put | 8.8k |
+  | `put_nbi`, max_inflight 1 | 8.8k (the same, as it should be) |
+  | `put_nbi`, max_inflight 8 | 38.6k |
+  | `put_nbi`, max_inflight 64 | 48.7k |
+
+- **P5:** N = 1 gives 7M ops/s, because everything is local. For N = 2, 4, 6, 8
+  it is 17k, 25k, 26k and 23k: it flattens because one laptop's CPUs are
+  shared.
+- **P9:** barrier p50 is 127, 181, 210, 338, 386 and 523 µs for N = 2, 3, 4, 5,
+  6 and 8. The dissemination barrier has ⌈log₂N⌉ rounds, but locally the
+  growth is mostly CPU contention.
+
+### 24. Bakery without fences rarely breaks on one laptop
+
+**What we saw.** C5n (`bakery check nofence 300`) gave 1 overlap in 1 of 4
+runs with 3 PEs, and 0 overlaps in 2 runs with 4 PEs.
+
+**Why it is rare.** The bug needs a `put_nbi` to `choosing[]` or `number[]` to
+still be in flight while another PE reads that entry. On loopback that window
+is a few microseconds.
+
+**What this means.** The test script only checks that C5n reports a RESULT,
+not that overlaps happened. For showing the effect of a missing fence, C4
+(about 25 % stale) is the reliable demo, and C5 is the "proven algorithm still
+needs fences" talking point. The window should be larger across laptops.
+
+### Checklist for the 3-laptop session
+
+1. Same commit on all three laptops, `brew install grpc pkg-config`, `make clean && make`.
+2. `ifconfig | grep "inet "` on each, then fix A, B and C in all four `lab/*.conf` files. C is a placeholder (.104).
+3. Allow the firewall and Local Network access for the terminal or VS Code (finding 11).
+4. Smoke test: `scripts/labrun lab/lab3.conf ./build/basics` on all three, within 30 s of each other.
+5. Then the C-case table in README.md, then the benchmarks into `results/lab/`.

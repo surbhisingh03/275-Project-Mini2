@@ -2,7 +2,6 @@ build/
 *.o
 *.dSYM
 .DS_Store
-__pycache__/
 /hosts
 .vscode/
-hosts4
+Design_doc/

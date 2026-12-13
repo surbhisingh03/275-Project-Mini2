@@ -1,88 +1,58 @@
-// The symmetric heap. Every PE makes the same malloc/free calls in the same
-// order, and the allocator is deterministic, so the offsets come out the same.
+// F2: the symmetric heap. A bump allocator with 8-byte alignment: every PE
+// makes the same calls in the same order, so every PE gets the same offsets
+// without sending anything. Each PE hashes its call sequence; the hashes are
+// compared at the next barrier (PGAS_ERR_HEAP_MISMATCH).
 #include "internal.h"
 
-#include <stdio.h>
 #include <string.h>
 
-const size_t ALIGN = 64;
+static uint64_t top = 0;                            // next free offset
+static std::map<uint64_t, uint64_t> blocks;         // offset -> size
 
-static std::map<uint64_t, uint64_t> blocks;     // offset -> size of used blocks
-static uint64_t history = 7;                    // hash of all malloc/free calls
-
-// compare our call history with the other PEs. also acts as a barrier
-static int check_same(uint64_t h) {
-    std::vector<std::vector<char>> all;
-    int err = exchange(&h, sizeof h, all);
-    if (err) return err;
-    for (auto &v : all) {
-        if (memcmp(v.data(), &h, sizeof h) != 0) {
-            fprintf(stderr, "pgas PE %d: malloc/free calls are not the same on all PEs\n", g.me);
-            return PGAS_ERR_MISMATCH;
-        }
-    }
-    history = h;
-    return PGAS_OK;
+static void remember(uint64_t v) {
+    std::lock_guard<std::mutex> lk(g.mu);
+    g.heap_hash = (g.heap_hash ^ v) * 1099511628211ull;
 }
 
 extern "C" void *pgas_malloc(size_t size) {
     if (!g.ready) {
-        set_error(PGAS_ERR_STATE);
+        fail(PGAS_ERR_NOT_INIT, "pgas_malloc: pgas_init has not been called");
         return NULL;
     }
-    // rounding up would overflow for a huge size, so cap it first. it still
-    // goes through check_same because the other PEs are waiting for us there
-    size_t want = size > g.heap_size ? g.heap_size + 1 : size;
-    size_t need = (want + ALIGN - 1) / ALIGN * ALIGN;
-
-    // first fit: look for a gap between the used blocks
-    uint64_t pos = 0;
-    for (auto &b : blocks) {
-        if (b.first - pos >= need) break;
-        pos = b.first + b.second;
+    remember(size * 2 + 1);
+    if (size == 0) return NULL;
+    uint64_t need = (size + 7) / 8 * 8;
+    if (size > g.heap_size || need > g.heap_size - top) {
+        fail(PGAS_ERR_HEAP_FULL, "pgas_malloc(%zu): only %llu of %zu MB left in the symmetric heap", size,
+             (unsigned long long)(g.heap_size - top), g.heap_size >> 20);
+        return NULL;
     }
-    bool fits = pos + need <= g.heap_size;
-    if (fits) {
-        memset(g.heap + pos, 0, need);
-        if (g.rep_mode) replica_clear(pos, need);
-    }
-
-    int err = check_same(history * 31 + size);
-    if (!err && !fits) {
-        fprintf(stderr, "pgas_malloc: heap is full, raise PGAS_HEAP_SIZE\n");
-        err = PGAS_ERR_NOMEM;
-    }
-    set_error(err);
-    if (err || size == 0) return NULL;
-    blocks[pos] = need;
+    uint64_t off = top;
+    top += need;
+    blocks[off] = need;
+    memset(g.heap + off, 0, need);      // may be reused after a free
+    memory_clear(off, need);
+    if (top > g.heap_hw) g.heap_hw = top;
     if (tracing())
-        trace("pgas_malloc(%zu) -> offset %llu. Every PE got the same offset (checked: all made the same calls)", size,
-              (unsigned long long)pos);
-    if (pos + need > g.heap_hw) g.heap_hw = pos + need;     // how much a full copy has to send
-    return g.heap + pos;
+        trace("pgas_malloc(%zu) -> offset %llu. Every PE gets this same offset with no messages (checked at the next "
+              "barrier)", size, (unsigned long long)off);
+    set_error(PGAS_OK);
+    return g.heap + off;
 }
 
+// A bump allocator can only give back the last block; others stay reserved.
 extern "C" int pgas_free(void *ptr) {
-    if (!g.ready) return set_error(PGAS_ERR_STATE);
+    if (!g.ready) return fail(PGAS_ERR_NOT_INIT, "pgas_free: pgas_init has not been called");
     if (!ptr) return set_error(PGAS_OK);
-    uint64_t off = pgas_local_offset(ptr);
-    if (!blocks.count(off)) return set_error(PGAS_ERR_ARG);
-
-    // make sure nobody is still writing to it
-    int err = pgas_barrier_all();
-    if (!err) err = check_same(history * 31 + off + 1);
-    if (!err) blocks.erase(off);
-    if (tracing() && !err) trace("pgas_free(offset %llu) on every PE", (unsigned long long)off);
-    return set_error(err);
-}
-
-extern "C" uint64_t pgas_local_offset(const void *ptr) {
-    const char *p = (const char *)ptr;
-    if (!g.ready || p < g.heap || p >= g.heap + g.heap_size) return (uint64_t)-1;
-    return p - g.heap;
-}
-
-extern "C" int pgas_addr_is_symmetric(const void *addr, size_t nbytes) {
-    uint64_t off = pgas_local_offset(addr);
-    return off != (uint64_t)-1 && nbytes <= g.heap_size - off;
+    char *p = (char *)ptr;
+    if (p < g.heap || p >= g.heap + g.heap_size)
+        return fail(PGAS_ERR_NOT_SYMMETRIC, "pgas_free: %p is not in the symmetric heap", ptr);
+    uint64_t off = p - g.heap;
+    auto it = blocks.find(off);
+    if (it == blocks.end()) return fail(PGAS_ERR_ARG, "pgas_free: offset %llu is not the start of a block", (unsigned long long)off);
+    remember(off * 2);
+    if (off + it->second == top) top = off;
+    blocks.erase(it);
+    if (tracing()) trace("pgas_free(offset %llu)", (unsigned long long)off);
+    return set_error(PGAS_OK);
 }
