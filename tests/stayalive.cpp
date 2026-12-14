@@ -1,14 +1,3 @@
-// C9/C10: every PE keeps working (one fetch_add on the next PE's counter every
-// 200 ms) and prints what happens, while a PE is cut off or frozen.
-//
-//   stayalive [SECONDS] --cut 2@2000:4000     C9: PE 2's cable is "pulled" at 2 s
-//                                             for 4 s (or pull it for real)
-//   stayalive [SECONDS] --pause 2@2000:4000   C10: PE 2 is frozen for 4 s; when it
-//                                             wakes up it is a zombie
-// Run with replication = on so the others keep serving PE 2's partition.
-// Expected: the majority side carries on in a new view; the cut-off PE gets
-// PGAS_ERR_NO_QUORUM; once it is reachable again (or wakes up) its messages
-// are refused and it gets PGAS_ERR_STALE_EPOCH.
 #include "common.h"
 
 int main(int argc, char **argv) {

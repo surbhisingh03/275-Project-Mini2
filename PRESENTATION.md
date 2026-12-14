@@ -12,7 +12,7 @@ IMPLEMENTATION.md §6; the commands are in the README table.
 - OpenSHMEM-style API: `pgas_malloc`, `put`, `get`, `fetch_add`, `compare_swap`, locks, barrier
 - Every remote access is a gRPC call with protobuf (no JSON, no OpenMPI)
 - 3 laptops, one shared heap, each laptop owns a partition
-- vs a cache server: one hop instead of two, and no single server that can die
+- vs a cache server: one hop instead of two (96 vs 157 µs on the same gRPC stack), and no single server that can die
 
 ## 2. How a put travels
 
@@ -35,7 +35,7 @@ does the copy, because laptops have no RDMA hardware.
 | fence / quiet / barrier | wait until your writes have landed |
 | lock | ticket lock: fair, one round trip to take |
 
-**Demo:** C1 (30,000 exact) vs C2 (≈half lost) → C3 inventory (CAS vs oversell) → C4 (no fence: ~25 % stale; fence: 0)
+**Demo:** Step 0 F1 basics (smoke test) → Step 1 C1 (30,000 exact) vs C2 (≈half lost)
 
 ## 4. When a machine dies
 
@@ -47,25 +47,24 @@ does the copy, because laptops have no RDMA hardware.
 | keep the data | primary-backup, backup on the next PE, sync or async |
 | take over | promote the backup, re-copy to a new backup, resend; duplicates suppressed by request id |
 
-**Demo:** C6 kill PE 3 → still 30,000, replicas MATCH, stall 2 ms → C8 kill the coordinator → PE 1 takes over
+**Demo:** Step 2 C6 kill the data holder (lab4) → still 30,000, replicas MATCH, stall 2 ms → Step 3 C8 kill the coordinator → PE 1 takes over
 
 ## 5. The hard cases
 
 - **Network split (C9):** both sides think the other is dead. Only the majority continues; the minority gets `NO_QUORUM`. No split brain.
 - **Zombie (C10):** a frozen PE wakes up still thinking it is primary. The epoch on every message plus leases → `STALE_EPOCH`.
-- **Two failures (C11):** 5 PEs, kill two in a row, still exact (re-replication in between).
 
-**Demo:** C9 with `--cut`, or pull laptop C's cable → C10 with `--pause`
+**Demo:** Step 4 C9 with `--cut`, or pull laptop C's cable → Step 5 C10 with `--pause`
 
-## 6. Numbers (one laptop; laptop numbers to add)
+## 6. Numbers (one laptop, loopback) — the one-slide results deck
 
-| | |
-| --- | --- |
-| raw TCP / TCP via a relay / PGAS put (8 B) | 18 / 36 / 96 µs |
-| `put_nbi` pipelining (64 in flight) | 5.5× blocking |
-| sync replication | atomic throughput ½; async ≈ free |
-| ticket vs Bakery lock, N = 6 | 2.4× faster |
-| failover time | = suspect timeout for a silent failure; 1–6 ms for `kill -9` |
+| Exp | | |
+| --- | --- | --- |
+| P1 | latency vs size | ~97 µs flat to 32 KB, 331 µs at 1 MB |
+| P2 | raw TCP / plain gRPC / **PGAS put** / **gRPC via server** (64 B) | 20 / 77 / **96** / **157** µs |
+| P7 | replication off / sync / async (put) | 97 / 194 / 110 µs |
+| P8 | ticket vs Bakery lock, N = 6 | 2.3× faster |
+| P9 | dissemination vs central barrier, N = 8 | 594 vs 569 µs: a tie; the gain is no single root |
 
 ## 7. Why this design
 
@@ -77,6 +76,6 @@ does the copy, because laptops have no RDMA hardware.
 ## Demo checklist
 
 1. All 3 laptops: same commit, `make`, IPs in `lab/*.conf`, firewall allowed.
-2. `scripts/labrun lab/lab3.conf ./build/basics`: smoke test.
-3. C1 → C2 → C3/C3n → C4n/C4 → C6 → C8 → C9 → C10 → C12 (startup errors last).
+2. `scripts/labrun lab/lab3.conf ./build/basics`: smoke test (Step 0).
+3. Step 0 F1 → Step 1 C1/C2 → Step 2 C6 (lab4) → Step 3 C8 → Step 4 C9 → Step 5 C10.
 4. Add `PGAS_TRACE=1` to one run (e.g. C1 with 2 iterations) to show the step-by-step trace.

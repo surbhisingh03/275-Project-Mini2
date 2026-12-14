@@ -10,7 +10,7 @@ B = build
 SRC = config init trace message transport_grpc heap rma lock coll member memory
 OBJS = $(SRC:%=$(B)/%.o) $(B)/gen/pgas.pb.o $(B)/gen/pgas.grpc.pb.o
 
-TESTS = counter inventory msgpass bakery stayalive errors basics
+TESTS = basics counter stayalive bakery
 BENCH = bench relay
 PROGS = $(TESTS:%=$(B)/%) $(BENCH:%=$(B)/%)
 
@@ -43,14 +43,15 @@ $(B)/%: tests/%.cpp $(B)/libpgas.a tests/common.h include/pgas.h
 $(B)/bench: bench/bench.cpp $(B)/libpgas.a tests/common.h include/pgas.h
 	$(CXX) -std=c++17 -O2 -g -Wall -Wextra -Iinclude -Itests -o $@ $< $(B)/libpgas.a $(LIBS)
 
-$(B)/relay: bench/relay.cpp
-	$(CXX) -std=c++17 -O2 -g -Wall -o $@ $<
+# P2 baselines: raw TCP and plain gRPC (the library's Packet, no libpgas)
+$(B)/relay: bench/relay.cpp $(B)/gen/pgas.pb.o $(B)/gen/pgas.grpc.pb.o
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LIBS)
 
-# correctness cases C1-C12 on this machine (local processes)
+# demo cases F1, C1, C2, C6, C8, C9, C10 + startup errors (local processes)
 test: all
 	./scripts/run_tests.sh
 
-# performance experiments P1-P10 on this machine, CSVs in results/
+# performance experiments P1, P2, P7, P8, P9 on this machine, CSVs in results/local/
 bench: all
 	./scripts/run_bench.sh
 

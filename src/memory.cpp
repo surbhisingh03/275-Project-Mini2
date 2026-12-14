@@ -1,15 +1,3 @@
-// Serving memory: F4 atomics under the partition lock, F6 lock state, F8
-// primary/backup replication, F11 duplicate detection, and promotion.
-//
-// Partition L (PE L's heap) has its primary on host_of(L): the first live PE
-// at or after L in the ring, which is L itself while L is alive. The primary's
-// backup is the next live PE after it. With replication on, every write the
-// primary applies is forwarded to the backup as {seq, op, writer, result}:
-//   sync:  the reply to the writer waits until the backup confirms
-//   async: the reply goes at once; records leave through a bounded queue
-// When a primary is removed from the view, its backup is by definition the new
-// host_of(L): it promotes the backup and serves L from then on. Then every PE
-// copies what it serves to its (possibly new) backup: re-replication.
 #include "internal.h"
 
 #include <deque>
@@ -19,19 +7,19 @@
 
 enum RepKind { R_WRITE, R_ATOMIC, R_BEGIN, R_CHUNK, R_TABLE, R_LOCKS, R_END };
 
-struct Applied {            // F11: last request applied from one writer
+struct Applied {
     uint64_t seq;
     int64_t result, result2;
 };
 
-struct Held {               // reply waiting for the backup (sync)
-    int dest;               // writer, or us
+struct Held {
+    int dest;
     int buddy;
     Msg reply;
     bool local;
 };
 
-struct Parked {             // request for a partition we are about to take over
+struct Parked {
     int src;
     Msg m;
     std::vector<char> data;
@@ -42,14 +30,13 @@ struct Queued {
     std::vector<char> data;
 };
 
-// F4: the partition lock. Lock order: mem_mu, then g.mu.
 static std::mutex mem_mu;
-static char *hosted[MAX_PES];           // partitions we serve; hosted[me] = g.heap
-static char *backup[MAX_PES];           // partitions we keep a backup of
-static bool valid[MAX_PES];             // backup is complete
-static bool lost[MAX_PES];              // we should serve it but had no backup
-static Applied applied[MAX_PES][MAX_PES];               // [partition][writer]
-static std::map<std::pair<int, uint64_t>, std::map<int64_t, int>> tickets;   // lock -> ticket -> PE
+static char *hosted[MAX_PES];
+static char *backup[MAX_PES];
+static bool valid[MAX_PES];
+static bool lost[MAX_PES];
+static Applied applied[MAX_PES][MAX_PES];
+static std::map<std::pair<int, uint64_t>, std::map<int64_t, int>> tickets;
 static int copied_to = -1;
 static uint64_t copied_set = 0;
 static uint32_t handled_epoch = 0;
@@ -58,7 +45,6 @@ static std::map<uint64_t, std::vector<Held>> copy_waiters;
 static uint64_t next_token = 1;
 static std::vector<Parked> parked;
 
-// async replication queue
 static std::mutex q_mu;
 static std::condition_variable q_cv;
 static std::deque<Queued> queue;
@@ -112,7 +98,7 @@ static uint64_t hosted_set() {
 }
 
 static void write_bytes(char *base, uint64_t off, const void *src, size_t len) {
-    if (len == 8 && off % 8 == 0) {     // a flag somebody may be waiting on
+    if (len == 8 && off % 8 == 0) {
         int64_t v;
         memcpy(&v, src, 8);
         __atomic_store_n((int64_t *)(base + off), v, __ATOMIC_RELEASE);
@@ -134,7 +120,6 @@ static void q_loop() {
         lk.unlock();
         int buddy = next_live(live_now());
         if (buddy >= 0) {
-            // keep the gRPC send queue short, so the bound really is async_queue
             while (transport_backlog(buddy) > 8 && !g.stopping)
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             send_msg(buddy, q.m, q.data.data(), q.data.size());
@@ -148,7 +133,6 @@ static void q_loop() {
 bool memory_init() {
     hosted[g.me] = g.heap;
     if (!g.c.replication || g.n < 2) return true;
-    // all heaps start as zeros, so our backup of the predecessor starts complete
     int pred = (g.me - 1 + g.n) % g.n;
     backup[pred] = new_region();
     if (!backup[pred]) return false;
@@ -191,13 +175,11 @@ void memory_clear(uint64_t offset, size_t len) {
     }
 }
 
-// Send a record to our backup. sync: *token is what the backup confirms.
-// mem_mu held.
 static void send_record(Msg r, const std::vector<char> &payload, uint64_t *token, int *buddy_out) {
     *token = 0;
     int buddy = next_live(live_now());
     *buddy_out = buddy;
-    if (buddy < 0) return;      // nobody left to hold a copy
+    if (buddy < 0) return;
     if (g.c.sync) {
         r.seq = *token = next_token++;
         send_msg(buddy, r, payload.data(), payload.size());
@@ -212,13 +194,12 @@ static void send_record(Msg r, const std::vector<char> &payload, uint64_t *token
     q_cv.notify_all();
 }
 
-// Skip the turns of tickets whose PE is no longer a member. w = lock words.
 static bool skip_dead_tickets(int lpe, uint64_t off, int64_t *w, uint64_t live) {
     auto &reg = tickets[{lpe, off}];
     bool changed = false;
     while (w[1] < w[0]) {
         auto it = reg.find(w[1]);
-        if (it == reg.end()) break;             // unknown: don't guess
+        if (it == reg.end()) break;
         if (live & bit(it->second)) {
             __atomic_store_n(&w[2], it->second + 1, __ATOMIC_RELEASE);
             return changed;
@@ -233,8 +214,6 @@ static bool skip_dead_tickets(int lpe, uint64_t off, int64_t *w, uint64_t live) 
     return changed;
 }
 
-// F6 lock operations, run by the lock's owner. w[0] next_ticket, w[1]
-// now_serving, w[2] holder (PE + 1).
 static int lock_op(int src, int lpe, int64_t *w, uint64_t off, int kind, int64_t *v, int64_t *v2) {
     auto &reg = tickets[{lpe, off}];
     switch (kind) {
@@ -262,8 +241,6 @@ static int lock_op(int src, int lpe, int64_t *w, uint64_t off, int kind, int64_t
         }
         return PGAS_OK;
     case A_UNLOCK: {
-        // holder 0 with a ticket being served means we lost track of who (a
-        // recovered lock); a free lock (serving == next) can't be released
         if (w[1] >= w[0] || (w[2] != 0 && w[2] != src + 1)) return PGAS_ERR_NOT_OWNER;
         reg.erase(w[1]);
         __atomic_store_n(&w[1], w[1] + 1, __ATOMIC_RELEASE);
@@ -279,8 +256,6 @@ static int lock_op(int src, int lpe, int64_t *w, uint64_t off, int kind, int64_t
     return PGAS_ERR_ARG;
 }
 
-// Apply a put or atomic to partition lpe, which we serve, and forward it to
-// our backup. mem_mu held. *token != 0: the reply must wait for the backup.
 static int apply(int src, int lpe, const Msg &m, const char *data, int64_t *v, int64_t *v2, uint64_t *token,
                  int *buddy) {
     *token = 0;
@@ -348,7 +323,6 @@ static void release(const Held &h) {
     }
 }
 
-// put/get/atomic from another PE
 static void serve(int src, const Msg &m, const char *data, bool from_parked) {
     std::lock_guard<std::mutex> lk(mem_mu);
     int lpe = m.lpe;
@@ -379,7 +353,7 @@ static void serve(int src, const Msg &m, const char *data, bool from_parked) {
                       src, lpe);
             parked.push_back(Parked{src, m, std::vector<char>(data, data + m.len)});
         }
-        return;     // the sender resends after its own view change
+        return;
     }
     if (lost[lpe]) {
         r.code = PGAS_ERR_PEER_DOWN;
@@ -428,7 +402,6 @@ static void serve(int src, const Msg &m, const char *data, bool from_parked) {
     send_msg(src, r);
 }
 
-// a record from the primary we back up
 static void keep_backup(int src, const Msg &m, const char *data) {
     std::lock_guard<std::mutex> lk(mem_mu);
     int lpe = m.lpe;
@@ -455,7 +428,7 @@ static void keep_backup(int src, const Msg &m, const char *data) {
             size_t span = m.len - sizeof head;
             if (m.offset > g.heap_size || span > g.heap_size - m.offset) break;
             write_bytes(base, m.offset, data + sizeof head, span);
-            if (span == sizeof(pgas_lock_t)) {      // lock state: keep the ticket table too
+            if (span == sizeof(pgas_lock_t)) {
                 int64_t *w = (int64_t *)(base + m.offset);
                 auto &reg = tickets[{lpe, m.offset}];
                 if (head[0] == A_TICKET) reg[head[1]] = m.a;
@@ -490,7 +463,7 @@ static void keep_backup(int src, const Msg &m, const char *data) {
         }
         if (m.code == R_WRITE && m.b) applied[lpe][m.a] = Applied{(uint64_t)m.b, 0, 0};
     }
-    if (m.seq) {    // sync: the primary is waiting for this
+    if (m.seq) {
         Msg a = new_msg(OP_REPLICA_ACK);
         a.seq = m.seq;
         send_msg(src, a);
@@ -527,7 +500,6 @@ void memory_msg(int src, const Msg &m, const char *data) {
     }
 }
 
-// an operation by this PE on a partition it serves (or a resend that landed here)
 int memory_local(int lpe, Msg m, const void *data, int64_t *v, int64_t *v2, void *dest) {
     std::lock_guard<std::mutex> lk(mem_mu);
     *v = *v2 = 0;
@@ -547,8 +519,6 @@ int memory_local(int lpe, Msg m, const void *data, int64_t *v, int64_t *v2, void
     return err;
 }
 
-// Send everything we serve to our backup. mem_mu held. Returns the token the
-// backup confirms at the end (sync), else 0.
 static uint64_t full_copy(int buddy) {
     uint64_t hw = g.heap_hw;
     uint64_t token = 0;
@@ -586,8 +556,6 @@ static uint64_t full_copy(int buddy) {
     return token;
 }
 
-// A PE died holding a lock, or waiting in line for it: move the line on.
-// mem_mu held.
 static void recover_locks(uint64_t live) {
     for (auto &kv : tickets) {
         int lpe = kv.first.first;
@@ -632,7 +600,6 @@ void memory_after_view(uint32_t epoch, uint64_t removed, uint64_t live) {
         if (epoch <= handled_epoch) return;
         handled_epoch = epoch;
         if (g.c.replication) {
-            // promotion: partitions whose primary was removed and whose backup is us
             for (int lpe = 0; lpe < g.n; lpe++) {
                 if (host_of(lpe, live) != g.me || hosted[lpe]) continue;
                 if (backup[lpe] && valid[lpe]) {
@@ -647,7 +614,6 @@ void memory_after_view(uint32_t epoch, uint64_t removed, uint64_t live) {
                          "(PGAS_ERR_PEER_DOWN)", lpe);
                 }
             }
-            // keep only backups of what our predecessor serves now
             int pred = prev_live(live);
             for (int lpe = 0; lpe < g.n; lpe++) {
                 if (backup[lpe] && (pred < 0 || host_of(lpe, live) != pred)) {
@@ -658,7 +624,6 @@ void memory_after_view(uint32_t epoch, uint64_t removed, uint64_t live) {
                 }
             }
             memory_drain();
-            // replies waiting for a backup that was removed now wait for the full copy
             std::vector<Held> orphans;
             for (auto it = held.begin(); it != held.end();) {
                 if (removed & bit(it->second.buddy)) {
@@ -686,8 +651,6 @@ void memory_after_view(uint32_t epoch, uint64_t removed, uint64_t live) {
     after_view_requests(removed, live, epoch);
 }
 
-// ---- API ----
-
 extern "C" int pgas_replication_mode(void) { return !g.c.replication ? 0 : g.c.sync ? 2 : 1; }
 
 extern "C" int pgas_host_of(int pe) {
@@ -711,17 +674,15 @@ static uint64_t checksum(const char *p, uint64_t len) {
     return h;
 }
 
-// F8 "done when": every PE reports a checksum of each partition it serves and
-// each backup it holds; they must match.
 extern "C" int pgas_check_replicas(void) {
     if (!g.ready) return fail(PGAS_ERR_NOT_INIT, "check_replicas: pgas_init has not been called");
     int err = wait_quiet();
     memory_drain();
     std::vector<std::vector<char>> sync;
-    if (!err) err = exchange(nullptr, 0, sync);     // everything sent before this has arrived
+    if (!err) err = exchange(nullptr, 0, sync);
     if (err) return fail(err, "check_replicas");
 
-    std::vector<int64_t> mine;      // (partition, role 0 = primary / 1 = backup, checksum)
+    std::vector<int64_t> mine;
     uint64_t hw = g.heap_hw;
     {
         std::lock_guard<std::mutex> lk(mem_mu);

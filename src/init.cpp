@@ -1,4 +1,3 @@
-// F1: startup and shutdown
 #include "internal.h"
 
 #include <signal.h>
@@ -6,10 +5,8 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 
-// never freed, so it's still valid if the program exits without finalize
 State &g = *new State;
 
-// SIGUSR1 simulates pulling this PE's network cable (and plugging it back)
 static void on_cut(int) { g.cut = !g.cut; }
 
 extern "C" double pgas_wtime(void) {
@@ -28,7 +25,6 @@ extern "C" int pgas_init(const char *config_path) {
         g.me = -1;
         return set_error(err);
     }
-    // PGAS_TRACE works even if the config doesn't set trace
     g.n = g.c.host.size();
     g.majority = g.n / 2 + 1;
     g.live = g.routed_live = (g.n == 64) ? ~0ull : bit(g.n) - 1;
@@ -60,7 +56,6 @@ extern "C" int pgas_init(const char *config_path) {
     g.ready = true;
     if (tracing()) trace("connected to all %d other PE(s); startup barrier", g.n - 1);
 
-    // startup barrier, then wait until heartbeats confirm we can reach a majority
     err = pgas_barrier_all();
     if (!err) {
         std::unique_lock<std::mutex> lk(g.mu);
@@ -80,7 +75,6 @@ extern "C" int pgas_finalize(void) {
     for (int i = 0; i < g.n && err == PGAS_ERR_VIEW_CHANGED; i++) err = pgas_barrier_all();
     memory_drain();
 
-    // say goodbye and wait for the others, so closing doesn't look like a crash
     uint64_t live;
     bool ok;
     {

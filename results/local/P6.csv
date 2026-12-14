@@ -1,9 +1,0 @@
-exp,variant,x,metric,value
-P6,one_owner,3,total_ops_per_s,15827.000
-P6,spread,3,total_ops_per_s,16337.000
-P6,one_owner,4,total_ops_per_s,21112.000
-P6,spread,4,total_ops_per_s,20734.000
-P6,one_owner,6,total_ops_per_s,24837.000
-P6,spread,6,total_ops_per_s,25742.000
-P6,one_owner,8,total_ops_per_s,25808.000
-P6,spread,8,total_ops_per_s,23745.000

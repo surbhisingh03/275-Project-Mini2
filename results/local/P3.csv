@@ -1,5 +1,0 @@
-exp,variant,x,metric,value
-P3,chunk=64K,8388608,MB_per_s,1002.767
-P3,chunk=256K,8388608,MB_per_s,2225.971
-P3,chunk=1M,8388608,MB_per_s,2154.857
-P3,chunk=4M,8388608,MB_per_s,1951.382

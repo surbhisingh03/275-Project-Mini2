@@ -1,16 +1,9 @@
-// F3 puts and gets, F4 atomics, F5 quiet/fence/wait_until.
-//
-// Every remote operation gets a request id (seq) and is kept until answered,
-// so it can be sent again after rpc_timeout_ms or to a new primary after a
-// failover. The owner remembers the last id it applied from each writer and
-// drops repeats (F11), so a resent fetch_add is never counted twice.
 #include "internal.h"
 
 #include <algorithm>
 #include <stdio.h>
 #include <string.h>
 
-// the checks every call makes (F3/F12 errors)
 static int check(const void *ptr, size_t len, int pe, uint64_t *off, const char *what) {
     if (!g.ready) return fail(PGAS_ERR_NOT_INIT, "%s: pgas_init has not been called", what);
     if (pe < 0 || pe >= g.n)
@@ -27,8 +20,6 @@ static int check(const void *ptr, size_t len, int pe, uint64_t *off, const char 
     return PGAS_OK;
 }
 
-// Which PE serves partition lpe now. Waits while a failover is being handled,
-// so new writes can't overtake resent ones. g.mu held.
 static int route(std::unique_lock<std::mutex> &lk, int lpe, int *host) {
     int64_t start = now_ms(), deadline = start + g.c.op_timeout_ms;
     while (true) {
@@ -54,7 +45,6 @@ static std::string via(int lpe, int host) {
     return " (PE " + std::to_string(lpe) + "'s partition is served by PE " + std::to_string(host) + " now)";
 }
 
-// wait for the answer to request seq
 static int wait_request(uint64_t seq, int64_t *value, int64_t *value2) {
     std::unique_lock<std::mutex> lk(g.mu);
     int64_t deadline = now_ms() + g.c.op_timeout_ms;
@@ -82,7 +72,6 @@ static int wait_request(uint64_t seq, int64_t *value, int64_t *value2) {
     }
 }
 
-// sync replication: our own writes count as done once the backup confirmed
 static int wait_local_backup() {
     std::unique_lock<std::mutex> lk(g.mu);
     bool ok = wait_ms(lk, g.c.op_timeout_ms, [] { return g.rep_local == 0 || g.no_quorum || g.fenced; });
@@ -94,7 +83,7 @@ static int wait_local_backup() {
 void finish_request(int src, const Msg &m, const char *data) {
     std::lock_guard<std::mutex> lk(g.mu);
     auto it = g.requests.find(m.seq);
-    if (it == g.requests.end() || it->second.done) return;     // late or duplicate answer
+    if (it == g.requests.end() || it->second.done) return;
     Request &r = it->second;
     r.err = m.code;
     r.value = m.a;
@@ -127,8 +116,6 @@ void finish_request(int src, const Msg &m, const char *data) {
     }
     g.cv.notify_all();
 }
-
-// ---- puts and gets ----
 
 static int put(void *dest, const void *source, size_t nbytes, int pe, bool nbi) {
     const char *what = nbi ? "put_nbi" : "put";
@@ -272,8 +259,6 @@ extern "C" int pgas_get(void *dest, const void *source, size_t nbytes, int pe) {
     return set_error(PGAS_OK);
 }
 
-// ---- atomics ----
-
 int64_t atomic_op(const void *dest, int kind, int64_t a, int64_t b, int pe, int64_t *value2) {
     std::string what = atomic_name(kind, a, b);
     bool lock_op = kind == A_TICKET || kind == A_TRYLOCK || kind == A_UNLOCK;
@@ -347,8 +332,6 @@ extern "C" int64_t pgas_atomic_fetch(const int64_t *dest, int pe) {
     return atomic_op(dest, A_FETCH, 0, 0, pe, nullptr);
 }
 
-// ---- quiet, fence, wait_until ----
-
 int wait_quiet() {
     std::unique_lock<std::mutex> lk(g.mu);
     bool ok = wait_ms(lk, g.c.op_timeout_ms, [] {
@@ -383,7 +366,6 @@ extern "C" int pgas_quiet(void) {
     return set_error(PGAS_OK);
 }
 
-// F5 simple version: fence = quiet, stronger than OpenSHMEM requires
 extern "C" int pgas_fence(void) {
     if (tracing()) trace("fence: implemented as quiet (wait for every earlier put), so later puts can't overtake them");
     return pgas_quiet();
@@ -437,8 +419,6 @@ extern "C" int pgas_wait_until(int64_t *ivar, int cmp, int64_t value) {
     return set_error(PGAS_OK);
 }
 
-// ---- after a view change, and timeouts ----
-
 struct Resend {
     uint64_t seq;
     int host, lpe;
@@ -446,9 +426,6 @@ struct Resend {
     std::vector<char> data;
 };
 
-// The view changed: requests to removed PEs go to the new primary (same id,
-// so the new primary drops any the backup already had), or fail without
-// replication. Oldest first, and before new operations may be routed.
 void after_view_requests(uint64_t removed, uint64_t live, uint32_t epoch) {
     std::vector<Resend> out;
     {
@@ -487,7 +464,6 @@ void after_view_requests(uint64_t removed, uint64_t live, uint32_t epoch) {
             send_msg(o.host, o.m, o.data.data(), o.data.size());
             continue;
         }
-        // we are the new primary: do it here
         char *dest = nullptr;
         {
             std::lock_guard<std::mutex> lk(g.mu);
@@ -518,7 +494,6 @@ void after_view_requests(uint64_t removed, uint64_t live, uint32_t epoch) {
     g.cv.notify_all();
 }
 
-// rpc_timeout_ms passed without an answer: send it again
 void resend_slow_requests(int64_t now) {
     std::vector<Resend> out;
     {

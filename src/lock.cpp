@@ -1,16 +1,7 @@
-// F6: distributed ticket lock.
-//
-// The lock is three words on one owner PE: next_ticket, now_serving, holder.
-//   acquire: t = fetch_add(next_ticket, 1); poll now_serving until it is t
-//   release: now_serving += 1
-// Tickets are served in the order they were taken (FIFO, fair). The owner
-// remembers which PE took which ticket, so after a view change it can skip
-// the turn of a PE that died holding the lock or waiting for it (memory.cpp).
 #include "internal.h"
 
 #include <algorithm>
 
-// the owner PE of a lock, picked from its address
 static int lock_owner(const pgas_lock_t *lock) {
     uint64_t off = (const char *)lock - g.heap;
     return (off / sizeof(pgas_lock_t)) % g.n;
@@ -23,7 +14,7 @@ static bool in_heap(const pgas_lock_t *lock) {
 
 extern "C" int pgas_set_lock(pgas_lock_t *lock) {
     if (!in_heap(lock)) {
-        atomic_op(lock, A_TICKET, 0, 0, 0, nullptr);    // reports the right error
+        atomic_op(lock, A_TICKET, 0, 0, 0, nullptr);
         return pgas_last_error();
     }
     int owner = lock_owner(lock);
@@ -42,10 +33,10 @@ extern "C" int pgas_set_lock(pgas_lock_t *lock) {
     }
     int wait_us = 20;
     int64_t deadline = now_ms() + g.c.op_timeout_ms;
-    bool quiet = g.c.trace < 2;      // don't trace every poll unless trace = 2
+    bool quiet = g.c.trace < 2;
     while (serving != ticket) {
         std::this_thread::sleep_for(std::chrono::microseconds(wait_us));
-        wait_us = std::min(wait_us * 2, 200);       // backoff, capped near a few round trips
+        wait_us = std::min(wait_us * 2, 200);
         int saved = g.c.trace;
         if (quiet) g.c.trace = 0;
         serving = atomic_op(&lock->now_serving, A_FETCH, 0, 0, owner, nullptr);
@@ -76,7 +67,6 @@ extern "C" int pgas_test_lock(pgas_lock_t *lock) {
 
 extern "C" int pgas_clear_lock(pgas_lock_t *lock) {
     if (!g.ready) return fail(PGAS_ERR_NOT_INIT, "clear_lock: pgas_init has not been called");
-    // writes made under the lock must land before the next holder gets in
     int err = pgas_quiet();
     if (err) return err;
     int owner = in_heap(lock) ? lock_owner(lock) : 0;

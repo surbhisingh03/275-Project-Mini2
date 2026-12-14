@@ -1,18 +1,3 @@
-// C5 and P8: Lamport's Bakery lock built from plain puts and gets, next to the
-// library's ticket lock.
-//
-//   bakery check fence   [ITERS]   Bakery with a fence after each write
-//   bakery check nofence [ITERS]   Bakery with put_nbi and no fence
-//   bakery bench ticket  [ITERS]   time the ticket lock (P8)
-//   bakery bench bakery  [ITERS]   time the Bakery lock (P8)
-//
-// Bakery state: choosing[N] lives on one PE and number[N] on another, so the
-// writes travel on different streams. Lamport's proof assumes a write is
-// visible before the next one; without a fence it may not be.
-// Inside the critical section each PE does fetch_add(+1) on an occupancy
-// counter: if the old value isn't 0, two PEs were inside at once (an overlap).
-// It also increments a plain counter with get + put, which only comes out
-// exact if the lock really excludes.
 #include "common.h"
 
 #include <algorithm>
@@ -76,7 +61,7 @@ int main(int argc, char **argv) {
     long overlaps = 0;
     double acquire_total = 0;
     die_if(barrier(), "barrier");
-    double t = pgas_wtime();       // from here to the barrier after the loop: wall time for everyone
+    double t = pgas_wtime();
     for (long i = 0; i < iters; i++) {
         double t1 = pgas_wtime();
         if (ticket) die_if(pgas_set_lock(lock), "set_lock");

@@ -1,6 +1,0 @@
-exp,variant,x,metric,value
-P5,fetch_add_random,1,total_ops_per_s,6953230.000
-P5,fetch_add_random,2,total_ops_per_s,17471.000
-P5,fetch_add_random,4,total_ops_per_s,24714.000
-P5,fetch_add_random,6,total_ops_per_s,26381.000
-P5,fetch_add_random,8,total_ops_per_s,23424.000

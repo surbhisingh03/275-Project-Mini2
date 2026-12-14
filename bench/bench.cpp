@@ -1,12 +1,8 @@
 // Performance experiments. Prints CSV lines "experiment,variant,x,metric,value"
 // from the coordinator (PE 0), so a script can collect them.
 //
-//   bench latency [EXP]   P1/P7: put and get, 8 B - 1 MB, median and p99 (PE 0 -> PE 1)
-//   bench bandwidth       P3: 8 MB puts, MB/s (vary chunk_size with PGAS_CHUNK_SIZE)
-//   bench pipeline        P4: 8 B puts, blocking vs put_nbi (vary PGAS_MAX_INFLIGHT)
-//   bench scale           P5: every PE does fetch_add on random other PEs for 2 s
-//   bench hotspot         P6: everyone on one counter vs each on its own
-//   bench barrier         P9: barrier latency
+//   bench latency [EXP]   P1/P2/P7: put and get, 8 B - 1 MB, median and p99 (PE 0 -> PE 1)
+//   bench barrier         P9: our dissemination barrier vs a central barrier
 #include "common.h"
 
 #include <algorithm>
@@ -41,11 +37,11 @@ static void latency(const char *exp) {
             int reps = size >= 262144 ? 50 : 300;
             for (int op = 0; op < 2; op++) {
                 std::vector<double> t;
-                for (int i = 0; i < reps + 10; i++) {
+                for (int i = 0; i < reps + 50; i++) {
                     double s = pgas_wtime();
                     if (op == 0) die_if(pgas_put(buf, local.data(), size, 1), "put");
                     else die_if(pgas_get(local.data(), buf, size, 1), "get");
-                    if (i >= 10) t.push_back((pgas_wtime() - s) * 1e6);     // skip warm-up
+                    if (i >= 50) t.push_back((pgas_wtime() - s) * 1e6);     // skip warm-up
                 }
                 std::string v = label + (op == 0 ? "put" : "get");
                 csv(exp, v, size, "p50_us", pct(t, 0.5));
@@ -67,89 +63,44 @@ static void latency(const char *exp) {
     die_if(barrier(), "barrier");
 }
 
-static void bandwidth() {
-    const size_t SIZE = 8 << 20;
-    char *buf = (char *)pgas_malloc(SIZE);
-    std::vector<char> local(SIZE, 3);
-    die_if(barrier(), "barrier");
-    if (me == 0 && n > 1) {
-        die_if(pgas_put(buf, local.data(), SIZE, 1), "warm-up");
-        int reps = 10;
-        double s = pgas_wtime();
-        for (int i = 0; i < reps; i++) die_if(pgas_put(buf, local.data(), SIZE, 1), "put");
-        double secs = pgas_wtime() - s;
-        csv("P3", "chunk=" + env_or("PGAS_CHUNK_SIZE", "1M"), SIZE, "MB_per_s", reps * SIZE / secs / 1e6);
-    }
-    die_if(barrier(), "barrier");
-}
-
-static void pipeline() {
-    int64_t *buf = (int64_t *)pgas_malloc(8 * 4096);
-    die_if(barrier(), "barrier");
-    if (me == 0 && n > 1) {
-        const int K = 3000;
-        int64_t v = 1;
-        double s = pgas_wtime();
-        for (int i = 0; i < K; i++) die_if(pgas_put(&buf[i % 4096], &v, 8, 1), "put");
-        csv("P4", "blocking", 1, "ops_per_s", K / (pgas_wtime() - s));
-        s = pgas_wtime();
-        for (int i = 0; i < K; i++) die_if(pgas_put_nbi(&buf[i % 4096], &v, 8, 1), "put_nbi");
+// The textbook alternative to our dissemination barrier: everyone reports to
+// PE 0 (one fetch_add each), PE 0 waits for all N, then releases everyone
+// with one put per PE. 2 message delays, but PE 0 handles 2(N-1) messages.
+// Built from the public API, so it is only a benchmark, not used by the library.
+static void central_barrier(int64_t *count, int64_t *release, int64_t gen) {
+    die_if(pgas_quiet(), "quiet");
+    if (me == 0) {
+        pgas_add(count, 1, 0);
+        die_if(pgas_wait_until(count, PGAS_CMP_GE, gen * n), "wait");
+        for (int pe = 1; pe < n; pe++) die_if(pgas_put_nbi(release, &gen, 8, pe), "release");
         die_if(pgas_quiet(), "quiet");
-        csv("P4", "nbi", atol(env_or("PGAS_MAX_INFLIGHT", "64").c_str()), "ops_per_s", K / (pgas_wtime() - s));
+    } else {
+        die_if(pgas_add(count, 1, 0), "arrive");
+        die_if(pgas_wait_until(release, PGAS_CMP_GE, gen), "wait");
     }
-    die_if(barrier(), "barrier");
-}
-
-// every PE runs `op` for `secs` and the totals are added up
-template <class F>
-static double timed_total(int64_t *slots, double secs, F op, bool active = true) {
-    die_if(barrier(), "barrier");
-    long count = 0;
-    double s = pgas_wtime();
-    while (active && pgas_wtime() - s < secs) {
-        op();
-        count++;
-    }
-    double rate = count / (pgas_wtime() - s);
-    int64_t total = 0;
-    gather_sum(slots, (int64_t)rate, &total);
-    die_if(barrier(), "barrier");
-    return (double)total;
-}
-
-static void scale() {
-    int64_t *counters = (int64_t *)pgas_malloc(8);
-    int64_t *slots = (int64_t *)pgas_malloc(64 * 8);
-    srand(me + 1);
-    double total = timed_total(slots, 2.0, [&] {
-        int target = n == 1 ? 0 : (me + 1 + rand() % (n - 1)) % n;
-        pgas_fetch_add(counters, 1, target);
-    });
-    csv("P5", "fetch_add_random", n, "total_ops_per_s", total);
-}
-
-static void hotspot() {
-    int64_t *counter = (int64_t *)pgas_malloc(8);
-    int64_t *slots = (int64_t *)pgas_malloc(64 * 8);
-    // PE 0 owns the hot counter and only serves (its own adds would be local memory
-    // ops and swamp the total). Workers are PEs 1..n-1 in both runs, all ops remote.
-    bool worker = me != 0;
-    double hot = timed_total(slots, 2.0, [&] { pgas_fetch_add(counter, 1, 0); }, worker);
-    double spread = timed_total(slots, 2.0, [&] { pgas_fetch_add(counter, 1, (me + 1) % n); }, worker);
-    csv("P6", "one_owner", n, "total_ops_per_s", hot);
-    csv("P6", "spread", n, "total_ops_per_s", spread);
 }
 
 static void barriers() {
-    std::vector<double> t;
+    int64_t *count = (int64_t *)pgas_malloc(8);
+    int64_t *release = (int64_t *)pgas_malloc(8);
+    std::vector<double> t, c;
     die_if(barrier(), "barrier");
     for (int i = 0; i < 510; i++) {
         double s = pgas_wtime();
         die_if(pgas_barrier_all(), "barrier");
         if (i >= 10) t.push_back((pgas_wtime() - s) * 1e6);
     }
-    csv("P9", "barrier", n, "p50_us", pct(t, 0.5));
-    csv("P9", "barrier", n, "p99_us", pct(t, 0.99));
+    die_if(barrier(), "barrier");
+    for (int i = 0; i < 510; i++) {
+        double s = pgas_wtime();
+        central_barrier(count, release, i + 1);
+        if (i >= 10) c.push_back((pgas_wtime() - s) * 1e6);
+    }
+    die_if(barrier(), "barrier");
+    csv("P9", "dissemination", n, "p50_us", pct(t, 0.5));
+    csv("P9", "dissemination", n, "p99_us", pct(t, 0.99));
+    csv("P9", "central", n, "p50_us", pct(c, 0.5));
+    csv("P9", "central", n, "p99_us", pct(c, 0.99));
 }
 
 int main(int argc, char **argv) {
@@ -158,12 +109,8 @@ int main(int argc, char **argv) {
     n = pgas_n_pes();
     std::string what = argc > 1 ? argv[1] : "latency";
     if (what == "latency") latency(argc > 2 ? argv[2] : "P1");
-    else if (what == "bandwidth") bandwidth();
-    else if (what == "pipeline") pipeline();
-    else if (what == "scale") scale();
-    else if (what == "hotspot") hotspot();
     else if (what == "barrier") barriers();
-    else if (me == 0) fprintf(stderr, "usage: bench latency|bandwidth|pipeline|scale|hotspot|barrier\n");
+    else if (me == 0) fprintf(stderr, "usage: bench latency|barrier\n");
     pgas_finalize();
     return 0;
 }

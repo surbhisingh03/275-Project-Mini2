@@ -15,8 +15,8 @@ Contents
 3. Features (F1–F10, F13) and where they live
 4. How each mechanism works
 5. How to read the output
-6. Demo scenarios C1–C12, step by step
-7. Performance experiments P1–P10
+6. Demo scenarios (F1, C1, C2, C6, C8, C9, C10), step by step
+7. Performance experiments (P1, P2, P7, P8, P9)
 8. File by file
 9. Questions we may get
 
@@ -116,18 +116,18 @@ The `op` values:
 
 | # | Feature | Where | Status |
 | --- | --- | --- | --- |
-| F1 | Config file (`host:port` lines + settings), rank detection, startup handshake | `config.cpp`, `transport_grpc.cpp`, `init.cpp` | done, C12a–d |
+| F1 | Config file (`host:port` lines + settings), rank detection, startup handshake | `config.cpp`, `transport_grpc.cpp`, `init.cpp` | demo F1; startup errors C12a–d |
 | F2 | Symmetric heap: `pgas_malloc` / `pgas_free`, same offsets on every PE | `heap.cpp`, checked in `coll.cpp` | done, F1 test |
 | F3 | One-sided `put`, `get`, `put_nbi`; chunking of large transfers | `rma.cpp`, `memory.cpp` | done, 1 B–8 MB checked |
-| F4 | Remote atomics: `fetch_add`, `add`, `compare_swap`, `swap`, `atomic_fetch` | `rma.cpp`, `memory.cpp` (`do_atomic`) | done, C1/C3 |
-| F5 | Ordering and consistency: `quiet`, `fence`, `barrier_all`, `wait_until` | `rma.cpp`, `coll.cpp` | done, C4 |
-| F6 | Distributed lock (ticket lock, survives the holder dying) | `lock.cpp`, `memory.cpp` (`lock_op`) | done, F6/P8 |
-| F7 | Heartbeats, failure detection, pause detection | `member.cpp` | done, F7/C10 |
-| F8 | Primary-backup replication, sync or async; replica check | `memory.cpp` | done, C6/C7/F8 |
-| F9 | Membership views: coordinator, view change with majority, fencing, leases | `member.cpp`, `message.cpp` | done, C8–C10 |
-| F10 | Failover: promotion, re-replication, resends, duplicate suppression | `memory.cpp`, `rma.cpp` | done, C6–C8, C11 |
+| F4 | Remote atomics: `fetch_add`, `add`, `compare_swap`, `swap`, `atomic_fetch` | `rma.cpp`, `memory.cpp` (`do_atomic`) | demo C1 (vs the race in C2) |
+| F5 | Ordering and consistency: `quiet`, `fence`, `barrier_all`, `wait_until` | `rma.cpp`, `coll.cpp` | used inside the barrier and the lock; P9 |
+| F6 | Distributed lock (ticket lock, survives the holder dying) | `lock.cpp`, `memory.cpp` (`lock_op`) | P8 |
+| F7 | Heartbeats, failure detection, pause detection | `member.cpp` | demo C9, C10 |
+| F8 | Primary-backup replication, sync or async; replica check | `memory.cpp` | demo C6 (replicas MATCH); P7 |
+| F9 | Membership views: coordinator, view change with majority, fencing, leases | `member.cpp`, `message.cpp` | demo C8, C9, C10 |
+| F10 | Failover: promotion, re-replication, resends, duplicate suppression | `memory.cpp`, `rma.cpp` | demo C6, C8 |
 | F13 | Every tuning knob in the config, overridable by `PGAS_<KEY>` | `config.cpp` | done (README table) |
-| — | Clear error codes and plain-English trace for the demo | `trace.cpp`, `pgas.h` | done, C12 |
+| — | Clear error codes and plain-English trace for the demo | `trace.cpp`, `pgas.h` | every demo; C12a–d |
 
 ---
 
@@ -164,7 +164,7 @@ The `op` values:
   (PE, offset), because raw pointers mean nothing on another laptop.
 - Every malloc and free is folded into a running hash. The barrier carries the
   min and max of that hash across PEs. If they differ, someone allocated
-  differently and the barrier returns `PGAS_ERR_HEAP_MISMATCH` (C12 shows this).
+  differently and the barrier returns `PGAS_ERR_HEAP_MISMATCH`.
 - `pgas_free` only gives back memory if the block was the last one allocated,
   a stack-like free. That is enough for our programs and keeps offsets
   identical without any agreement messages.
@@ -183,7 +183,7 @@ The `op` values:
 5. A blocking `put` returns when every chunk is acknowledged.
 
 `pgas_put_nbi` sends and returns at once. Up to `max_inflight` requests can be
-unacknowledged before the next call blocks; this is P4. `pgas_get` works the
+unacknowledged before the next call blocks. `pgas_get` works the
 same way, with `GET` / `GET_REPLY`. A put or get to our own PE is a `memcpy`
 under the partition lock.
 
@@ -193,7 +193,7 @@ under the partition lock.
 owner of the word, inside `do_atomic`, under that partition's lock.
 - **Why that makes them exact:** two PEs adding to the same counter at the
   same time are serialised at the owner. No update is lost (C1), and
-  `compare_swap` can never sell an item twice (C3).
+  `compare_swap` can never sell an item twice.
 - **Alignment:** an atomic needs an 8-byte aligned address, otherwise it
   returns `PGAS_ERR_MISALIGNED`.
 
@@ -328,7 +328,7 @@ When a view without PE L is committed:
 2. **Re-replication.** The new primary copies the whole partition to the new
    backup, in chunks: `R_BEGIN`, `R_CHUNK`…, `R_TABLE`, `R_LOCKS`, `R_END`.
    Sync replies that were waiting for the dead backup are released when the
-   copy is acknowledged. This is what lets C11 survive a *second* failure.
+   copy is acknowledged. This is what makes a *second* failure, later on, survivable too.
 3. **Locks.** Tickets held by the dead PE are skipped.
 4. **Resend.** Every request still waiting for a reply is re-sent to the new
    host, in request-id order.
@@ -378,8 +378,8 @@ marks a call that failed, with the error name. Example: one replicated
 ## 6. Demo scenarios
 
 For each scenario: what it shows, the command, what happens inside, the output
-to point at, and what to say. Every scenario passes in `make test` on one
-laptop. Exact 3-laptop commands are in the README table: run the **same**
+to point at, and what to say. They run in this order in the demo (steps 0–5),
+and every one passes in `make test` on one laptop. Exact 3-laptop commands are in the README table: run the **same**
 command on all three laptops with `scripts/labrun lab/labN.conf …`.
 
 Setup used below: **lab3** = PE 0 on A, PE 1 on B, PE 2 on C. **lab4** adds
@@ -417,59 +417,6 @@ and 2 each add 1, 10,000 times.
 - **Say:** "PGAS memory behaves like normal shared memory: plain reads and
   writes race. That is why the atomics in C1 exist."
 
-### C3 / C3n — Inventory: compare-and-swap vs check-then-act
-
-`./build/inventory safe 1000` and `./build/inventory naive 1000`. The stock is
-1000 items on one PE. Every PE is a "service" that sells 1–3 items per order
-until the stock is sold out.
-- **safe:** read the stock, then `compare_swap(stock, old, old − k)`. If
-  another service changed it in between, the CAS fails and we retry.
-  - **Look for:** `PASS: never below 0`; exactly 1000 sold.
-- **naive:** `get`, check `stock ≥ k`, `put(stock − k)`. Two services pass the
-  check on the same old value.
-  - **Look for:** `AS EXPECTED: oversold by 765`. Locally, 1765 were sold out
-    of 1000 and the stock is −1.
-- **Say:** "This is the classic oversell bug of a shop with several servers.
-  The fix is one atomic instruction executed at the owner."
-
-### C4 / C4n — Message passing: why fence exists
-
-`./build/msgpass fence|nofence 100 262144 --split`. PE 0 writes a 256 KB data
-block to PE 2, then sets a flag on PE 1. PE 1 waits for the flag, reads the
-data from PE 2 and checks it.
-- **nofence:** the data and the flag travel on *different* streams (0→2 and
-  0→1), so the flag can arrive first.
-  - **Look for:** `RESULT: 23 of 100 rounds read stale data` and
-    `STALE read` lines. Locally 23–29 of 100.
-- **fence:** `put_nbi(data); pgas_fence(); put_nbi(flag)`. The fence waits
-  until the data is acknowledged.
-  - **Look for:** `PASS: with a fence, never stale`.
-- **Worth telling:** without `--split`, both puts go to PE 1 on one ordered
-  stream and we *never* saw a stale read. Ordering comes for free on one
-  stream; a fence is needed when two streams are involved.
-
-### C5 / C5n — The Bakery lock needs fences
-
-`./build/bakery check fence|nofence 300`. Lamport's Bakery lock is built only
-from puts and gets. `choosing[]` lives on the last PE and `number[]` on the one
-before it. Inside the critical section each PE does `fetch_add` on an
-occupancy word; a non-zero old value means two PEs were inside at once.
-- **fence:** `RESULT: 0 overlaps`, and the plain counter is exact.
-- **nofence:** Lamport's proof assumes each write is visible before the next
-  read. With `put_nbi` and no fence it may not be.
-- **Be honest here:** on one laptop we saw an overlap in only 1 of 6 runs,
-  because loopback is fast and the window is tiny. C4 is the reliable
-  demonstration of the same effect. On real laptops the window is larger.
-- **Say:** "Algorithms proven for shared memory assume sequential consistency;
-  on PGAS you have to add the fences yourself."
-
-### F6 — Ticket lock protects a plain counter
-
-`./build/bakery bench ticket 200`. Each PE takes the library lock 200 times
-and does a non-atomic get + put on a plain counter inside it.
-- **Look for:** `RESULT: 0 overlaps … plain counter 600 of 600`.
-- **Say:** "The same racy code as C2 becomes exact under the lock."
-
 ### C6 — Kill a PE, sync replication: nothing lost
 
 `./build/counter atomic 10000 --kill 3@2000` on lab4 (replication on, sync).
@@ -496,17 +443,6 @@ The counter is in **PE 3's** partition, and PE 3 is the PE that gets killed:
   ```
 - **Say:** "The PE that held the data died, and the counter is still exact.
   The application saw one increment stall for 2 ms and got no error."
-
-### C7 — Same with async replication
-
-Same command with `PGAS_ACK_MODE=async`.
-- **Inside:** a write is acknowledged before the backup has it, so if the
-  primary dies with a non-empty queue, those updates are gone.
-- **Look for:** `PASS: exact`, or `AS EXPECTED (async): N acknowledged updates
-  lost`. Locally we always got 0 lost, because the queue drains in
-  microseconds.
-- **Say:** "Async trades a bounded loss window for speed. In P7 it costs
-  almost nothing, while sync halves atomic throughput."
 
 ### C8 — Kill the coordinator
 
@@ -578,46 +514,9 @@ laptop lid, or a VM being migrated.
 - **Say:** "This is the case where a simple heartbeat design corrupts data: the
   old primary wakes up and keeps writing. Epochs and leases make it harmless."
 
-### F7 — A short pause is not a failure
+### Startup errors (C12a–d) — clear messages instead of hangs
 
-`… ./build/stayalive 10 --pause 2@3000:600`. PE 2 is frozen for 0.6 s, which
-is less than the 1 s suspect timeout.
-- **Look for:** everyone `finished … view 0`, and no "suspect" line.
-- **Say:** "The timeout is a trade-off. P10 shows that failover time equals
-  the timeout, while a timeout that is too short turns hiccups into failovers."
-
-### C11 — Two failures in a row (5 PEs)
-
-`./build/counter atomic 10000 --kill 2@2000,3@5000` on lab5 (replication on).
-- **Inside:**
-  1. PE 2 dies. View 1 = {0,1,3,4} commits with 3 of 5 promises.
-  2. PE 3 is promoted for partition 2, and its data is copied to a new backup.
-  3. Later PE 3 dies. View 2 = {0,1,4} still has 3 of 5.
-  4. Partitions 2 and 3 are now served by PE 4. That works only because
-     re-replication restored the second copy in between.
-- **Look for:** two "view … committed" blocks, then `counter = 30000`,
-  `PASS: exact`, and every partition `MATCH`.
-- **Say:** "With k = 2 we survive any number of failures, as long as they are
-  one at a time, there is time to re-copy in between, and a majority remains."
-
-### C12 — Errors are clear and correct
-
-`./build/errors` checks that each misuse returns the right code and nothing
-crashes:
-- a call before init → `NOT_INIT`
-- PE out of range → `PE`
-- a stack pointer → `NOT_SYMMETRIC`
-- 128 MB past the end of the heap → `OUT_OF_BOUNDS`
-- a misaligned atomic → `MISALIGNED`
-- a NULL source buffer → `ARG`
-- `wait_until` with an unknown comparison → `ARG`
-- `clear_lock` on a lock we don't hold → `NOT_OWNER`
-- 1 TB malloc → `HEAP_FULL`
-- one PE doing an extra malloc before a barrier → `HEAP_MISMATCH`
-
-**Look for:** `RESULT: PASS, every error code was right`.
-
-Startup errors, worth showing live:
+Worth showing live if there is time; `make test` checks all four:
 
 | Case | How to trigger it | Message |
 | --- | --- | --- |
@@ -628,25 +527,20 @@ Startup errors, worth showing live:
 
 ---
 
-## 7. Performance experiments (P1–P10)
+## 7. Performance experiments (P1, P2, P7, P8, P9)
 
-`make bench` runs them on one laptop and writes `results/local/P*.csv`, with
-columns `exp,variant,x,metric,value`. The laptop runs are described in the
-README. The numbers below are one laptop over loopback; findings.md has the
-discussion.
+`make bench` runs them on one laptop in about 30 s and writes
+`results/local/P*.csv`, with columns `exp,variant,x,metric,value`. The laptop
+runs are described in the README. The numbers below are one laptop over
+loopback (they are also on the results slide); findings.md has the discussion.
 
 | Exp | Question | Local result |
 | --- | --- | --- |
-| P1 | Latency vs size | put/get p50 about 96 µs up to 32 KB, 150 µs at 256 KB, 420 µs at 1 MB. `fetch_add` 96 µs |
-| P2 | What does the library cost? | raw TCP 18 µs; raw TCP via a relay (2 hops) 36 µs; PGAS put 96 µs |
-| P3 | Bandwidth vs `chunk_size` | 64K: 1.0 GB/s; 256K: 2.2; 1M: 2.15; 4M: 1.95. Best in the middle |
-| P4 | Pipelining | blocking 8.8k ops/s; `put_nbi` with max_inflight 1/8/64: 8.8k / 38.6k / 48.7k |
-| P5 | Scaling with N (random fetch_add) | N = 2, 4, 6, 8: 17k, 25k, 26k, 23k ops/s; one laptop's CPUs saturate |
-| P6 | Hot spot vs spread | equal locally (CPU-bound); needs the laptops |
-| P7 | Cost of replication | 8 B put p50: off 167, sync 231, async 181 µs. Atomic counter: 7.8k / 3.9k / 7.2k ops/s |
-| P8 | Ticket vs Bakery | N = 2: 2725 vs 1840 locks/s; N = 6: 1289 vs 532 |
-| P9 | Barrier vs N | p50 127 µs (N = 2) to 523 µs (N = 8) |
-| P10 | Failover vs `suspect_timeout_ms` | silent failure: detection ≈ timeout (505 / 1003 / 2005 ms for 500 / 1000 / 2000); `kill -9`: 1–6 ms |
+| P1 | Latency vs size | put p50 about 98 µs, flat from 512 B to 32 KB; 152 µs at 256 KB; about 340–370 µs at 1 MB. `fetch_add` about 96 µs |
+| P2 | One hop with PGAS vs two hops through a server | raw TCP 20 µs; plain gRPC 79 µs; **PGAS put 98 µs**; **gRPC via a server 160–167 µs**. The library adds about 20 µs over plain gRPC; the server hop adds about 85 µs |
+| P7 | Cost of replication | 4 KB put p50: off 98–100, sync 197–201, async 114–118 µs (sync = 2× write cost). Atomic counter: 7.7k / 3.8k / 6.3k ops/s |
+| P8 | Ticket vs Bakery | N = 2: about 2700 vs 1820 locks/s; N = 6: about 1120 vs 515 (ticket 2.1–2.3× faster) |
+| P9 | Dissemination barrier (ours) vs central barrier | a tie up to 8 PEs (e.g. 594 vs 569 µs at 8); central is ahead at 10–15 PEs on one laptop because it sends fewer messages; dissemination's advantage needs many separate machines |
 
 ---
 
@@ -676,13 +570,10 @@ discussion.
 
 | Program | Cases |
 | --- | --- |
-| `basics` | F1–F3 |
-| `counter` | C1, C2, C6, C7, C8, C11, P10 |
-| `inventory` | C3 |
-| `msgpass` | C4 |
-| `bakery` | C5, F6, P8 |
-| `stayalive` | C9, C10, F7 |
-| `errors` | C12 |
+| `basics` | F1 (startup, offsets, 1 B–8 MB transfers) |
+| `counter` | C1, C2, C6, C8 |
+| `stayalive` | C9, C10 |
+| `bakery` | P8 (`bench ticket\|bakery`); its `check` mode is the Bakery-with/without-fences experiment, not in the demo |
 
 `common.h` holds the shared helpers:
 - `say()`, the fault flags `--kill PE@MS`, `--cut PE@MS:DUR` and
@@ -691,8 +582,8 @@ discussion.
 - `gather_sum`
 
 **Benchmarks** ([bench/](bench/)):
-- `bench`: latency, bandwidth, pipeline, scale, hotspot, barrier
-- `relay`: a raw TCP echo, relay and client, as the P2 baseline
+- `bench`: `latency` (P1, P2, P7) and `barrier` (P9, ours vs a central barrier)
+- `relay`: the P2 baselines. A raw TCP echo and client; a plain gRPC echo, client and cache-style server (stores the message, forwards it to B, acks A after B acks). It uses the library's `Packet` and the same kind of stream, but not libpgas
 
 **Scripts**
 
@@ -700,11 +591,12 @@ discussion.
 | --- | --- |
 | `scripts/pgasrun -n N prog …` | N PEs on this laptop, with a temporary config on 127.0.0.1 ports |
 | `scripts/labrun CONFIG prog …` | the same command on every laptop; starts the PEs whose IP is this laptop's |
-| `scripts/run_tests.sh` | `make test`: 25 checks, logs in `build/logs/` |
-| `scripts/run_bench.sh [P1 P4 …]` | `make bench`: CSVs in `results/local/` |
+| `scripts/demo_A.sh`, `demo_B.sh`, `demo_C.sh` | guided demo, one per laptop: checks the IP, menu of Steps 0–5, per-laptop notes on what to watch and say; shared logic in `demo_common.sh` |
+| `scripts/run_tests.sh` | `make test`: 14 checks (the demo cases + startup errors), logs in `build/logs/` |
+| `scripts/run_bench.sh [P1 P2 …]` | `make bench`: CSVs in `results/local/` |
 
-**Configs:** [lab/](lab/) `lab3`, `lab4`, `lab5` and `lab6` for the three
-laptops.
+**Configs:** [lab/](lab/) `lab3` (one PE per laptop), `lab4` (adds PE 3 on
+laptop C for C6) and `lab6` (two PEs per laptop, for P9).
 
 ---
 
@@ -720,7 +612,7 @@ the interface; gRPC is how it crosses machines.
 
 **Why one bidirectional stream instead of a unary RPC per operation?** A unary
 call costs a new HTTP/2 stream per operation, and calls can complete out of
-order. One stream per pair gives us per-pair ordering for free (C4), which is
+order. One stream per pair gives us per-pair ordering for free, which is
 what `put` ordering needs. It also lets either side send without a new call.
 
 **Is there a leader?** For data, no: every PE owns its own partition and

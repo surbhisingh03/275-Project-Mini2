@@ -1,13 +1,3 @@
-// F1/F13: the config file.
-//
-//   # line i that is host:port = PE i
-//   192.168.0.103:25000
-//   192.168.0.102:25000
-//   heap_size = 64M
-//   replication = on
-//
-// Every setting can be overridden with an environment variable PGAS_<KEY>
-// (PGAS_ACK_MODE=async), so benchmarks can sweep values without editing files.
 #include "internal.h"
 
 #include <arpa/inet.h>
@@ -49,7 +39,6 @@ static bool parse_int(const std::string &s, int lo, int hi, int *out) {
     return true;
 }
 
-// "" if ok, else why not
 static std::string set_key(Config &c, const std::string &k, const std::string &v) {
     size_t sz;
     if (k == "heap_size") {
@@ -122,7 +111,6 @@ int load_config(const char *path, Config &c) {
             }
             continue;
         }
-        // host:port, 1.2.3.4:port or [ipv6]:port
         size_t colon = line.rfind(':');
         std::string host = colon == std::string::npos ? "" : line.substr(0, colon);
         int port = 0;
@@ -140,7 +128,6 @@ int load_config(const char *path, Config &c) {
     if (c.host.empty()) return config_error("%s: no PEs listed (one host:port line per PE)", path);
     if ((int)c.host.size() > MAX_PES) return config_error("%s: too many PEs, the limit is 64", path);
 
-    // environment overrides: PGAS_HEAP_SIZE, PGAS_ACK_MODE, ...
     for (const char *k : KEYS) {
         std::string env = "PGAS_";
         for (const char *p = k; *p; p++) env += (char)toupper(*p);
@@ -155,7 +142,6 @@ int load_config(const char *path, Config &c) {
     return PGAS_OK;
 }
 
-// numeric forms of every address of this machine
 static std::vector<std::string> local_addresses() {
     std::vector<std::string> out = {"127.0.0.1", "::1"};
     struct ifaddrs *ifs;
@@ -186,7 +172,6 @@ static bool is_local(const std::string &host, const std::vector<std::string> &mi
     return found;
 }
 
-// Our PE number: $PGAS_PE, or the only config line that is this machine
 int pick_rank(const Config &c, int *me) {
     std::vector<std::string> mine = local_addresses();
     int n = c.host.size();

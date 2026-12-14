@@ -1,13 +1,9 @@
-// F2: the symmetric heap. A bump allocator with 8-byte alignment: every PE
-// makes the same calls in the same order, so every PE gets the same offsets
-// without sending anything. Each PE hashes its call sequence; the hashes are
-// compared at the next barrier (PGAS_ERR_HEAP_MISMATCH).
 #include "internal.h"
 
 #include <string.h>
 
-static uint64_t top = 0;                            // next free offset
-static std::map<uint64_t, uint64_t> blocks;         // offset -> size
+static uint64_t top = 0;
+static std::map<uint64_t, uint64_t> blocks;
 
 static void remember(uint64_t v) {
     std::lock_guard<std::mutex> lk(g.mu);
@@ -30,7 +26,7 @@ extern "C" void *pgas_malloc(size_t size) {
     uint64_t off = top;
     top += need;
     blocks[off] = need;
-    memset(g.heap + off, 0, need);      // may be reused after a free
+    memset(g.heap + off, 0, need);
     memory_clear(off, need);
     if (top > g.heap_hw) g.heap_hw = top;
     if (tracing())
@@ -40,7 +36,6 @@ extern "C" void *pgas_malloc(size_t size) {
     return g.heap + off;
 }
 
-// A bump allocator can only give back the last block; others stay reserved.
 extern "C" int pgas_free(void *ptr) {
     if (!g.ready) return fail(PGAS_ERR_NOT_INIT, "pgas_free: pgas_init has not been called");
     if (!ptr) return set_error(PGAS_OK);

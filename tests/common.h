@@ -1,10 +1,3 @@
-// Helpers shared by the test and benchmark programs.
-//
-// Fault injection, so the same command works on one laptop or three:
-//   --kill PE@MS[,PE@MS...]   that PE kills itself (kill -9) MS ms after start
-//   --cut PE@MS:DUR           that PE drops all network traffic for DUR ms
-//                             (as if its cable was pulled), then reconnects
-//   --pause PE@MS:DUR         that PE is frozen (SIGSTOP) for DUR ms, then SIGCONT
 #pragma once
 
 #include "pgas.h"
@@ -38,7 +31,6 @@ static void die_if(int err, const char *what) {
     exit(1);
 }
 
-// a barrier that tolerates one view change (a PE was removed meanwhile)
 static int barrier() {
     int err = pgas_barrier_all();
     for (int i = 0; i < 64 && err == PGAS_ERR_VIEW_CHANGED; i++) err = pgas_barrier_all();
@@ -67,7 +59,6 @@ static std::vector<Fault> parse_faults(const char *s, bool with_dur) {
     return out;
 }
 
-// Remove --kill/--cut/--pause from argv (returns the new argc)
 static int take_fault_args(int argc, char **argv) {
     int out = 1;
     for (int i = 1; i < argc; i++) {
@@ -79,7 +70,6 @@ static int take_fault_args(int argc, char **argv) {
     return out;
 }
 
-// killed or cut off PEs don't do work in the tests
 static inline bool is_victim(int pe) {
     for (auto &f : kills)
         if (f.pe == pe) return true;
@@ -88,7 +78,6 @@ static inline bool is_victim(int pe) {
     return false;
 }
 
-// start the faults that apply to this PE; call right after pgas_init
 static void arm_faults() {
     int me = pgas_my_pe();
     for (auto f : kills) {
@@ -113,7 +102,7 @@ static void arm_faults() {
     for (auto f : pauses) {
         if (f.pe != me) continue;
         pid_t parent = getpid();
-        if (fork() == 0) {      // a child freezes and thaws us
+        if (fork() == 0) {
             usleep(f.at_ms * 1000);
             fprintf(stdout, "[PE %d] *** freezing this process (SIGSTOP) for %d ms ***\n", me, f.dur_ms);
             fflush(stdout);
@@ -139,8 +128,6 @@ static void init_or_die(int argc, char **argv, int *new_argc) {
     arm_faults();
 }
 
-// Sum one number from every live PE; the result is valid on the lowest live
-// PE (returned true there). Uses a slot per PE on that PE.
 static inline bool gather_sum(int64_t *slots, int64_t mine, int64_t *total) {
     int me = pgas_my_pe(), n = pgas_n_pes();
     int reporter = pgas_coordinator();

@@ -1,8 +1,3 @@
-// gRPC transport. Every PE runs a gRPC server and each pair of PEs shares one
-// bidirectional stream (the lower PE dials the higher one). Messages on a
-// stream arrive in the order they were sent, which F5's ordering relies on.
-// Per peer: a reader thread that hands messages to handle_msg, and a writer
-// thread, so a slow peer can never block the reader.
 #include "internal.h"
 #include "pgas.grpc.pb.h"
 
@@ -23,13 +18,13 @@ struct Peer {
     bool closing = false;
     grpc::ClientContext *cctx = nullptr;
     grpc::ServerContext *sctx = nullptr;
-    std::thread reader;                 // dialing side only
+    std::thread reader;
 };
 
 static Peer *peers = new Peer[MAX_PES];
 static std::mutex start_mu;
 static std::condition_variable start_cv;
-static uint64_t accepted = 0;           // lower PEs that dialed us
+static uint64_t accepted = 0;
 static std::unique_ptr<grpc::Server> server;
 
 static Packet to_packet(const Msg &m, const void *data) {
@@ -62,7 +57,6 @@ static Msg to_msg(const Packet &p) {
     return m;
 }
 
-// what both sides must agree on
 static uint64_t settings_hash() {
     uint64_t h = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
@@ -75,7 +69,7 @@ static uint64_t settings_hash() {
 
 static Packet hello(int code) {
     Msg m = new_msg(OP_HELLO);
-    m.code = code;                          // VERSION, or <0 = refused
+    m.code = code;
     m.a = g.n;
     m.b = g.heap_size;
     m.offset = (g.c.replication ? 1 : 0) | (g.c.sync ? 2 : 0);
@@ -83,7 +77,6 @@ static Packet hello(int code) {
     return to_packet(m, NULL);
 }
 
-// "" if the other side's HELLO matches ours, else what differs
 static std::string mismatch(const Packet &p) {
     char buf[200];
     if (p.code() != VERSION) snprintf(buf, sizeof buf, "library version %d vs ours %d (rebuild both)", p.code(), VERSION);
@@ -97,7 +90,6 @@ static std::string mismatch(const Packet &p) {
     return buf;
 }
 
-// Read until the stream ends; a second thread does the writes
 template <class Stream>
 static void run_stream(int pe, Stream *stream) {
     trace_who = "net";
@@ -165,7 +157,6 @@ class Service : public pgasrpc::Pgas::Service {
 };
 static Service *service = new Service;
 
-// connect to a higher PE, retrying until the deadline (it may start later)
 static int dial(int pe, int64_t deadline) {
     Peer &p = peers[pe];
     grpc::ChannelArguments args;

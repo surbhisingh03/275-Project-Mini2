@@ -1,5 +1,3 @@
-// Demo-friendly output: the trace (trace = 1 in the config, or PGAS_TRACE=1),
-// notes that are always printed, and error explanations.
 #include "internal.h"
 
 #include <stdarg.h>
@@ -18,7 +16,7 @@ static void emit(const char *prefix_mark, const char *msg) {
                      g.me, trace_who, (pgas_wtime() - g.t0) * 1000, color ? "\033[0m" : "", prefix_mark, msg);
     if (n > (int)sizeof line - 2) n = sizeof line - 2;
     line[n++] = '\n';
-    (void)!write(2, line, n);   // one write per line, so threads don't mix
+    (void)!write(2, line, n);
 }
 
 void trace(const char *fmt, ...) {
@@ -30,7 +28,6 @@ void trace(const char *fmt, ...) {
     emit("", msg);
 }
 
-// important events (suspicion, view change, promotion, fencing): always shown
 void note(const char *fmt, ...) {
     char msg[600];
     va_list ap;
@@ -46,7 +43,6 @@ int set_error(int err) {
     return err;
 }
 
-// Set an error and, when tracing, say exactly what was wrong
 int fail(int err, const char *fmt, ...) {
     if (tracing()) {
         char msg[500];
@@ -113,7 +109,6 @@ extern "C" const char *pgas_errmsg(int err) {
     return "unknown error";
 }
 
-// 8 bytes are shown as a number, otherwise the first readable text, otherwise hex
 std::string preview(const void *data, size_t len) {
     if (!data || !len) return "";
     const unsigned char *p = (const unsigned char *)data;

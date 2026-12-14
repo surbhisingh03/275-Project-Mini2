@@ -1,16 +1,8 @@
-// F5 barrier: quiet, then a dissemination barrier (Hensgen, Finkel & Manber
-// 1988). In round k every PE signals the PE 2^k to its right and waits for the
-// one 2^k to its left; after ceil(log2 N) rounds everyone has heard from
-// everyone, with no coordinator. The signals also carry the smallest and
-// largest malloc/free hash seen so far, so a heap mismatch reaches every PE.
 #include "internal.h"
 
 #include <algorithm>
 #include <string.h>
 
-// Start a collective: its number and the members taking part. After a view
-// change the first collective returns PGAS_ERR_VIEW_CHANGED on every survivor
-// and numbering restarts, so all survivors line up again. g.mu held.
 static int coll_begin(std::unique_lock<std::mutex> &lk, uint64_t &seq, std::vector<int> &live) {
     (void)lk;
     if (g.fenced) return PGAS_ERR_STALE_EPOCH;
@@ -50,7 +42,7 @@ static int coll_recv(int pe, uint64_t seq, int round, std::vector<char> &out) {
     if (g.fenced) return PGAS_ERR_STALE_EPOCH;
     if (g.no_quorum) return PGAS_ERR_NO_QUORUM;
     if (g.epoch != g.coll_epoch) return PGAS_ERR_VIEW_CHANGED;
-    if (g.left & bit(pe)) return PGAS_ERR_ARG;      // it finalized and we didn't
+    if (g.left & bit(pe)) return PGAS_ERR_ARG;
     (void)ok;
     return PGAS_ERR_TIMEOUT;
 }
@@ -108,7 +100,6 @@ extern "C" int pgas_barrier_all(void) {
     return set_error(PGAS_OK);
 }
 
-// every member sends its data to every member (used by pgas_check_replicas)
 int exchange(const void *mine, size_t len, std::vector<std::vector<char>> &all) {
     uint64_t seq;
     std::vector<int> live;

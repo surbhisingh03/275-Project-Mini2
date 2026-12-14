@@ -1,5 +1,3 @@
-// Sending and dispatching messages. handle_msg runs on the transport's reader
-// thread ("net"), so the program on the receiving PE never calls receive.
 #include "internal.h"
 
 #include <string.h>
@@ -17,13 +15,11 @@ Msg new_msg(int op) {
 }
 
 void send_msg(int pe, Msg m, const void *data, size_t len) {
-    if (g.cut || pe == g.me) return;      // simulated cable pull drops everything
+    if (g.cut || pe == g.me) return;
     m.len = len;
     transport_send(pe, m, data);
 }
 
-// F4: run under the partition lock (memory.cpp), so read-modify-write is one
-// step. The word is still stored atomically for pgas_wait_until readers.
 int64_t do_atomic(int64_t *p, int kind, int64_t a, int64_t b) {
     int64_t old = __atomic_load_n(p, __ATOMIC_ACQUIRE);
     switch (kind) {
@@ -35,16 +31,13 @@ int64_t do_atomic(int64_t *p, int kind, int64_t a, int64_t b) {
     return old;
 }
 
-// Epoch fencing: a PE that the group removed (it crashed and came back, was
-// paused, or was cut off) may still think it is a member. Anything it sends
-// is refused, and we tell it so once in a while.
 static bool fenced_out(int src, const Msg &m) {
     static int64_t last_told[MAX_PES];
     uint32_t epoch;
     {
         std::lock_guard<std::mutex> lk(g.mu);
         if (g.live & bit(src)) return false;
-        if (g.left & bit(src)) return true;     // finished normally, ignore stragglers
+        if (g.left & bit(src)) return true;
         epoch = g.epoch;
     }
     int64_t now = now_ms();
@@ -55,7 +48,6 @@ static bool fenced_out(int src, const Msg &m) {
              "%u). Zombie fencing -> PGAS_ERR_STALE_EPOCH",
              m.op < OP_COUNT ? op_name[m.op] : "?", src, m.epoch, src, epoch);
     }
-    // a request gets an error reply so the caller returns at once
     int reply = m.op == OP_PUT ? OP_PUT_ACK : m.op == OP_GET ? OP_GET_REPLY : m.op == OP_ATOMIC ? OP_ATOMIC_REPLY : -1;
     if (reply >= 0) {
         Msg r = new_msg(reply);
@@ -77,8 +69,8 @@ void handle_msg(int src, const Msg &m, const char *data) {
 
     switch (m.op) {
     case OP_HEARTBEAT:
-        g.their_hb[src] = m.a;                          // echo it back in our next heartbeat
-        if (m.b > g.echo[src]) g.echo[src] = m.b;       // they heard our heartbeat sent at time b
+        g.their_hb[src] = m.a;
+        if (m.b > g.echo[src]) g.echo[src] = m.b;
         if (tracing(2)) trace("<- heartbeat from PE %d", src);
         break;
     case OP_PUT:

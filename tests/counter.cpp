@@ -1,17 +1,3 @@
-// C1/C2/C6/C7/C8/C11 and P10: a shared counter.
-//
-//   counter atomic [ITERS] [--owner PE] [--kill PE@MS,...] [--cut PE@MS:DUR] [--pace US]
-//   counter race   [ITERS] [--owner PE]
-//
-// The counter lives in one PE's partition (--owner, default the last PE, or
-// the first --kill victim so its partition has to survive). Every PE that is
-// not a kill victim adds 1 ITERS times:
-//   atomic: pgas_fetch_add, so the total must be exact (C1), even when a PE is
-//           killed with replication sync (C6). With async a few acknowledged
-//           updates may be lost, at most about async_queue (C7).
-//   race:   get, add 1, put. Updates get lost (C2).
-// Afterwards PE coordinator prints expected vs actual, and with replication
-// checks that every primary matches its backup (F8), and the failover timings.
 #include "common.h"
 
 #include <algorithm>
@@ -70,7 +56,7 @@ int main(int argc, char **argv) {
         }
     }
     double secs = pgas_wtime() - t;
-    for (auto &f : cuts)            // a cut-off PE stays silent until it is out of the group
+    for (auto &f : cuts)
         if (f.pe == me) {
             usleep((f.at_ms + f.dur_ms) * 1000);
             say("cut-off PE: %s", pgas_errname(barrier()));

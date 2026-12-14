@@ -1,7 +1,0 @@
-exp,variant,x,metric,value
-P4,blocking,1,ops_per_s,8843.253
-P4,nbi,1,ops_per_s,8810.113
-P4,blocking,1,ops_per_s,8303.626
-P4,nbi,8,ops_per_s,38614.801
-P4,blocking,1,ops_per_s,9289.181
-P4,nbi,64,ops_per_s,48659.498

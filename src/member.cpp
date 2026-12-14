@@ -1,21 +1,3 @@
-// F7 failure detection, F9 coordinator, F10 view change.
-//
-// F7: every PE sends a heartbeat to every member each heartbeat_ms. A member
-//     we haven't heard from for suspect_timeout_ms (any message counts), or
-//     whose connection closed, is suspected.
-// F9: the coordinator is the lowest live PE that nobody suspects (Bully
-//     style). Its only job is to propose view changes. If it is suspected, the
-//     next lowest takes over after a random backoff.
-// F10: the coordinator proposes view e+1 without the suspected PEs. It commits
-//     once a majority of the ORIGINAL N (N/2+1) accepted, and broadcasts it.
-//     A PE that can't reach a majority stops (PGAS_ERR_NO_QUORUM). Every
-//     message carries the sender's view; messages from a PE removed from the
-//     view are refused (PGAS_ERR_STALE_EPOCH, see message.cpp).
-//
-// Lease: heartbeats echo the send time of the other side's last heartbeat. A
-// PE serves and writes only while a majority echoed a heartbeat it sent in the
-// last 3/4 suspect timeout, so a cut-off or paused PE stops before the others
-// can have replaced it.
 #include "internal.h"
 
 #include <random>
@@ -24,7 +6,6 @@ static std::thread *thr;
 static std::atomic<bool> stop_flag{false};
 static std::mt19937 rng;
 
-// view change in progress (g.mu)
 static bool proposing = false;
 static uint32_t prop_epoch = 0;
 static uint64_t prop_live = 0, accepts = 0;
@@ -52,7 +33,6 @@ bool lease_ok() {
     return ok;
 }
 
-// heartbeat echoes don't signal the condition variable, so poll
 int wait_lease(std::unique_lock<std::mutex> &lk) {
     int64_t deadline = now_ms() + g.c.startup_ms;
     while (!g.no_quorum && !g.fenced && !lease_ok()) {
@@ -64,7 +44,7 @@ int wait_lease(std::unique_lock<std::mutex> &lk) {
     return PGAS_OK;
 }
 
-static void check_quorum() {     // g.mu held
+static void check_quorum() {
     int reach = count_bits(g.live & ~g.my_suspects);
     if (reach >= g.majority || g.no_quorum) return;
     g.no_quorum = true;
@@ -76,7 +56,7 @@ static void check_quorum() {     // g.mu held
     g.cv.notify_all();
 }
 
-static void suspect(int pe, bool direct, const char *why) {     // g.mu held
+static void suspect(int pe, bool direct, const char *why) {
     if (pe == g.me || !(g.live & bit(pe))) return;
     bool fresh = !(g.suspected & bit(pe));
     bool fresh_direct = direct && !(g.my_suspects & bit(pe));
@@ -91,9 +71,9 @@ static void suspect(int pe, bool direct, const char *why) {     // g.mu held
     if (direct) check_quorum();
 }
 
-static void start_proposal(Outbox &out, bool *commit_now) {    // g.mu held
+static void start_proposal(Outbox &out, bool *commit_now) {
     uint64_t want = g.live & ~g.suspected;
-    if (count_bits(want) < g.majority) return;      // can't commit; check_quorum handles us
+    if (count_bits(want) < g.majority) return;
     prop_epoch = std::max(g.epoch, g.promised) + 1;
     prop_live = want;
     g.promised = prop_epoch;
@@ -125,7 +105,6 @@ static void commit(uint32_t e, uint64_t newlive) {
     install_view(e, newlive);
 }
 
-// decide what to do about suspected members: tell the coordinator, or be it
 static void view_progress() {
     Outbox out;
     bool commit_now = false;
@@ -200,13 +179,13 @@ static void install_view(uint32_t e, uint64_t newlive) {
              lowest(newlive) != old_coord ? " (new coordinator)" : "");
         g.cv.notify_all();
     }
-    memory_after_view(e, removed, newlive);     // promote backups, re-replicate, resend
+    memory_after_view(e, removed, newlive);
     {
         std::lock_guard<std::mutex> lk(g.mu);
         g.failover.promote_ms = now_ms() - g.t_commit;
         g.have_failover = true;
     }
-    view_progress();    // anyone else still suspected?
+    view_progress();
 }
 
 void member_msg(int src, const Msg &m) {
@@ -232,7 +211,7 @@ void member_msg(int src, const Msg &m) {
             bool ok = !g.no_quorum && !g.fenced && m.seq > g.promised && m.seq > g.epoch;
             if (ok) {
                 g.promised = m.seq;
-                proposing = false;      // a higher proposal wins over ours
+                proposing = false;
             }
             r.code = ok ? 0 : 1;
             r.a = g.promised;
@@ -314,8 +293,8 @@ static void send_heartbeats(int64_t now) {
     for (int pe = 0; pe < g.n; pe++) {
         if (!(to & bit(pe))) continue;
         Msg m = new_msg(OP_HEARTBEAT);
-        m.a = now;                  // they echo it back: proves they heard us after `now`
-        m.b = g.their_hb[pe];       // echo theirs
+        m.a = now;
+        m.b = g.their_hb[pe];
         if (tracing(2)) trace("-> heartbeat to PE %d", pe);
         send_msg(pe, m);
     }
@@ -379,7 +358,6 @@ static void loop() {
                             "pulled"
                           : "simulated network cut over (SIGUSR1 again): messages flow again");
         }
-        // were we frozen (SIGSTOP, or starved)? then don't trust our view yet
         if (now - last_tick > std::max(3 * g.c.heartbeat_ms, 300)) {
             {
                 std::lock_guard<std::mutex> lk(g.mu);
@@ -412,8 +390,6 @@ void member_stop() {
     if (thr) thr->join();
     thr = nullptr;
 }
-
-// ---- API ----
 
 extern "C" int pgas_epoch(void) {
     std::lock_guard<std::mutex> lk(g.mu);

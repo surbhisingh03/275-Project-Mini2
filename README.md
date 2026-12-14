@@ -10,8 +10,9 @@ call over gRPC, using protobuf messages (not JSON). That combination is
 Outputs:
 - `build/libpgas.a` and `build/libpgas.so`
 - the API in [include/pgas.h](include/pgas.h)
-- test programs in [tests/](tests/) (Part 2A, cases C1–C12)
-- benchmarks in [bench/](bench/) (Part 2B, experiments P1–P10)
+- demo programs in [tests/](tests/): startup (F1), atomics vs a race (C1, C2),
+  and four failure cases (C6, C8, C9, C10)
+- benchmarks in [bench/](bench/): P1, P2, P7, P8, P9
 
 The interesting facts we found along the way are in [findings.md](findings.md).
 
@@ -19,8 +20,8 @@ The interesting facts we found along the way are in [findings.md](findings.md).
 
     brew install grpc pkg-config
     make            # library + tests + benchmarks into build/
-    make test       # C1-C12 on this laptop (25 checks, about 1 minute)
-    make bench      # P1-P10 on this laptop -> results/local/*.csv
+    make test       # demo cases + startup errors on this laptop (14 checks, < 1 minute)
+    make bench      # P1, P2, P7, P8, P9 on this laptop -> results/local/*.csv (~30 s)
 
 ## Config file
 
@@ -71,33 +72,36 @@ Example: `PGAS_TRACE=1 PGAS_SUSPECT_TIMEOUT_MS=500 scripts/labrun lab/lab3.conf 
 
 | Config | PEs | Used for |
 | --- | --- | --- |
-| `lab/lab3.conf` | A, B, C | most cases |
-| `lab/lab4.conf` | A, B, C, C' (PE 3 is the one we kill) | C6–C8 |
-| `lab/lab5.conf` | A, B, C, A', B' | C11 |
-| `lab/lab6.conf` | two PEs per laptop | P5, P6, P9 |
+| `lab/lab3.conf` | A, B, C | F1, C1, C2, C8, C9, C10, benchmarks |
+| `lab/lab4.conf` | A, B, C, C' (PE 3 is the one we kill) | C6 |
+| `lab/lab6.conf` | two PEs per laptop | P9 with 6 PEs |
 
-Below, `R` means `scripts/labrun`. Add `PGAS_TRACE=1` in front of any command
+**Easiest: the guided demo scripts.** Run `scripts/demo_A.sh` on laptop A,
+`scripts/demo_B.sh` on B and `scripts/demo_C.sh` on C. Each one checks that
+its IP matches its line in `lab/*.conf`, shows a menu of Steps 0–5 and, for
+every step, prints what happens, what *this* laptop should show and what to
+say. Then all three press Enter together. `scripts/demo_X.sh 2` runs one
+step and `scripts/demo_X.sh all` runs them in order. Press `t` in the menu to
+turn on `PGAS_TRACE`.
+
+The same steps by hand: below, `R` means `scripts/labrun`. Add `PGAS_TRACE=1` in front of any command
 to see each step explained.
 
-| Case | Command (on every laptop) | What you should see |
-| --- | --- | --- |
-| F1 | `R lab/lab3.conf ./build/basics` | ranks, identical offsets, 33 round trips from 1 B to 8 MB |
-| C1 | `R lab/lab3.conf ./build/counter atomic 10000` | `counter = 30000` exactly |
-| C2 | `R lab/lab3.conf ./build/counter race 10000` | updates lost (get + put is not atomic) |
-| C3 | `R lab/lab3.conf ./build/inventory safe 1000` | stock never below 0 (compare_swap) |
-| C3n | `R lab/lab3.conf ./build/inventory naive 1000` | oversold |
-| C4 | `R lab/lab3.conf ./build/msgpass fence 100 262144 --split` | 0 stale reads |
-| C4n | `R lab/lab3.conf ./build/msgpass nofence 100 262144 --split` | some stale reads (the data and the flag live on different PEs) |
-| C5 | `R lab/lab3.conf ./build/bakery check fence 300` | Bakery lock: 0 overlaps |
-| C5n | `R lab/lab3.conf ./build/bakery check nofence 300` | overlaps counted |
-| C6 | `R lab/lab4.conf ./build/counter atomic 10000 --kill 3@2000` | still 30000, FAILOVER timings, replicas MATCH |
-| C7 | `PGAS_ACK_MODE=async R lab/lab4.conf ./build/counter atomic 10000 --kill 3@2000` | loss at most the async queue (usually 0) |
-| C8 | `PGAS_REPLICATION=on R lab/lab3.conf ./build/counter atomic 10000 --kill 0@2000` | PE 1 becomes the new coordinator, view 1, still exact |
-| C9 | `PGAS_REPLICATION=on R lab/lab3.conf ./build/stayalive 20 --cut 2@3000:6000` | PE 2 cut off: the majority continues in view 1, PE 2 stops with `NO_QUORUM` |
-| C10 | `PGAS_REPLICATION=on R lab/lab3.conf ./build/stayalive 20 --pause 2@3000:6000` | PE 2 is frozen (SIGSTOP), wakes up as a zombie and gets `STALE_EPOCH` |
-| F7 | `PGAS_REPLICATION=on R lab/lab3.conf ./build/stayalive 10 --pause 2@3000:600` | a short pause causes no false alarm (still view 0) |
-| C11 | `R lab/lab5.conf ./build/counter atomic 10000 --kill 2@2000,3@5000` | two failures, still 30000 |
-| C12 | `R lab/lab3.conf ./build/errors` | every misuse returns the right error code |
+| Step | Case | Command (on every laptop) | What you should see |
+| --- | --- | --- | --- |
+| 0 | F1 startup | `R lab/lab3.conf ./build/basics` | ranks, identical offsets, 33 round trips from 1 B to 8 MB |
+| 1 | C1 atomic | `R lab/lab3.conf ./build/counter atomic 10000` | `counter = 30000` exactly |
+| 1 | C2 race | `R lab/lab3.conf ./build/counter race 10000` | about half the updates lost (get + put is not atomic) |
+| 2 | C6 kill the data holder | `R lab/lab4.conf ./build/counter atomic 10000 --kill 3@2000` | still 30000, FAILOVER timings, every replica MATCH |
+| 3 | C8 kill the coordinator | `PGAS_REPLICATION=on R lab/lab3.conf ./build/counter atomic 10000 --kill 0@2000` | PE 1 takes over as coordinator, view 1, still exact |
+| 4 | C9 network split | `PGAS_REPLICATION=on R lab/lab3.conf ./build/stayalive 20 --cut 2@3000:6000` | the majority continues in view 1; PE 2 stops with `NO_QUORUM` |
+| 5 | C10 zombie | `PGAS_REPLICATION=on R lab/lab3.conf ./build/stayalive 20 --pause 2@3000:6000` | PE 2 is frozen (SIGSTOP), wakes up as a zombie and gets `STALE_EPOCH` |
+
+The failures are built into the programs: `--kill`, `--cut` and `--pause`
+act only inside the PE they name, so nobody kills anything by hand. Settings
+must be the same on all three laptops (e.g. `PGAS_REPLICATION=on` on every
+one), otherwise startup refuses. After an interrupted run, `pkill -f build/`
+frees the ports.
 
 For C9 you can also really unplug laptop C, or turn its Wi-Fi off. `--cut` is
 the repeatable version: it drops every message to and from that PE without
@@ -118,15 +122,10 @@ output, e.g. `R lab/lab3.conf ./build/bench latency P1 > results/lab/P1.csv`.
 | Exp | Command | Question |
 | --- | --- | --- |
 | P1 | `./build/bench latency P1` | latency of put, get and fetch_add vs size |
-| P2 | `./build/relay echo 26000` on B, then `./build/relay client <B> 26000 tcp_direct` on A. Add `./build/relay relay 26001 <B> 26000` on C and point the client at C:26001 for `tcp_via_relay` | library cost vs a raw socket vs one extra hop |
-| P3 | `PGAS_CHUNK_SIZE=64K\|256K\|1M\|4M … ./build/bench bandwidth` | bandwidth vs chunk size |
-| P4 | `PGAS_MAX_INFLIGHT=1\|8\|64 … ./build/bench pipeline` | blocking put vs put_nbi |
-| P5 | `lab6.conf ./build/bench scale` | total ops/s vs N |
-| P6 | `lab6.conf ./build/bench hotspot` | everyone on one owner vs spread |
+| P2 | on B: `./build/relay tcp-echo 26000` and `./build/relay grpc-echo 26001`. On C (the server): `./build/relay grpc-server 26002 <B> 26001`. On A: `./build/relay tcp-client <B> 26000 tcp_direct`, `./build/relay grpc-client <B> 26001 grpc_direct`, `./build/relay grpc-client <C> 26002 grpc_via_server`. Plus `BENCH_LABEL=pgas_ … ./build/bench latency P2` on lab3 | raw TCP vs plain gRPC vs PGAS (1 hop) vs gRPC through a cache-style server (2 hops) |
 | P7 | `BENCH_LABEL=sync: PGAS_REPLICATION=on … ./build/bench latency P7` (also `off:`, `async:`) | cost of replication |
 | P8 | `./build/bakery bench ticket\|bakery 200` | ticket lock vs Bakery lock |
-| P9 | `lab6.conf ./build/bench barrier` | barrier latency vs N |
-| P10 | `PGAS_SUSPECT_TIMEOUT_MS=500\|1000\|2000 PGAS_HEARTBEAT_MS=… ./build/counter atomic 4000 --cut 2@2000:6000` | failover time vs suspect timeout |
+| P9 | `./build/bench barrier` (lab3, or lab6 for 6 PEs) | our dissemination barrier vs a central barrier |
 
 ## How it works (one paragraph each)
 
@@ -152,7 +151,7 @@ the owner never sees them, which is what "one-sided" means.
 **Locks.** `pgas_set_lock` is a ticket lock: one `fetch_add` takes a ticket,
 then the PE polls `now_serving`, backing off from 20 µs up to 200 µs. If a PE
 dies, its ticket is skipped. The Bakery lock in `tests/bakery.cpp` uses only
-put and get and serves as the comparison for P8 and C5.
+put and get and serves as the comparison for P8.
 
 **Failure detection.** Every PE sends a heartbeat every `heartbeat_ms`. A PE is
 suspected after `suspect_timeout_ms` of silence, or at once if its stream

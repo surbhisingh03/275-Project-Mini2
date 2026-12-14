@@ -734,6 +734,8 @@ The cost shows up on writes only; gets are unaffected. Locally, 3 PEs:
 
 ### 21. P2: what the library costs over a raw socket
 
+> **Superseded by finding 25.** The relay here was raw TCP, so it compared software stacks, not hops.
+
 Locally, p50 for small messages:
 
 | Path | p50 |
@@ -795,10 +797,145 @@ not that overlaps happened. For showing the effect of a missing fence, C4
 (about 25 % stale) is the reliable demo, and C5 is the "proven algorithm still
 needs fences" talking point. The window should be larger across laptops.
 
+### 25. P2 redone: PGAS (1 hop) vs gRPC through a server (2 hops), same stack
+
+**Why we redid it.** Finding 21 compared PGAS with a *raw TCP* relay, and the
+2-hop relay (36 µs) looked faster than a 1-hop PGAS put (96 µs). That compared
+software stacks, not hops: the relay forwarded bytes with no parsing,
+protobuf or replies.
+
+**The new setup.** `bench/relay.cpp` now also has a plain gRPC echo and a
+cache-style gRPC server. The server stores each message, forwards it to B, and
+acks A after B acks. It uses the library's `Packet` and the same kind of
+bidirectional stream, so only the number of hops differs.
+
+**Results.** Locally, p50:
+
+| Size | raw TCP | plain gRPC direct | **PGAS put** | **gRPC via server** |
+| --- | --- | --- | --- | --- |
+| 64 B | 20.6 µs | 79.9 µs | 98.4 µs | 166.0 µs |
+| 4 KB | 20.1 µs | 81.5 µs | 100.3 µs | 170.5 µs |
+| 1 MB | 93 µs | 281 µs | 404 µs | 642 µs |
+
+**What it shows.**
+- **With the same RPC stack, PGAS beats the server pattern by 1.7×**,
+  because it has one hop fewer. Across laptops a hop costs far more than on
+  loopback, so the gap should grow.
+- **gRPC + protobuf** costs about 60 µs over a raw socket.
+- **Our library** (argument checks, routing, request ids, a thread hand-off,
+  epoch checks) adds only about 18 µs over bare gRPC.
+- Raw TCP is the floor that no library can beat, not an alternative design.
+
+**Side fix.** `bench latency` now skips 50 warm-up round trips instead of 10.
+The first size (8 B) was noisy before: 129–172 µs.
+
+### 26. P9: our dissemination barrier vs a central barrier is a tie up to 8 PEs
+
+**Setup.** `bench barrier` now also times a central barrier built from the
+public API: each PE does `add(count, 1)` on PE 0, PE 0 waits for N arrivals,
+then puts a release flag to every PE.
+
+**Results.** Locally, p50, average of 2 runs:
+
+| PEs | 2 | 3 | 4 | 5 | 6 | 8 |
+| --- | --- | --- | --- | --- | --- | --- |
+| dissemination (ours) | 114 | 178 | 217 | 375 | 446 | 588 µs |
+| central | 112 | 173 | 240 | 305 | 392 | 564 µs |
+
+**Why there is no clear winner at this size.**
+- Central needs only 2 message delays (arrive, release). Dissemination needs
+  ⌈log₂N⌉ rounds, which is 3 at 8 PEs.
+- On one laptop all PEs share the CPUs, so the total number of messages
+  matters more than the load on PE 0. Dissemination sends N·log₂N messages per
+  barrier; central sends 2(N−1).
+
+**Where dissemination wins.** At hundreds of PEs on separate machines,
+central's PE 0 has to handle 2(N−1) messages alone and becomes the
+bottleneck. That is why MPI libraries use dissemination or tree barriers.
+
+**Lesson.** The choice is about scale and avoiding a hot spot, not raw speed at
+small N. The slide says "a tie at ≤ 8 PEs".
+
+**More PEs on one laptop (8 cores).** Central pulls ahead:
+
+| PEs | 8 | 10 | 12 | 15 |
+| --- | --- | --- | --- | --- |
+| dissemination | 650 / 599 | 1103 / 1022 | 1225 / 1290 | 1536 / 1582 µs |
+| central | 514 / 552 | 720 / 734 | 1355 / 852 | 1233 / 1170 µs |
+
+Each cell is run 1 / run 2. With more processes than cores, the total message
+count decides the time: at 15 PEs dissemination sends 60 messages per barrier
+and central sends 28. Each dissemination round also waits for one specific
+partner, which may be descheduled. Dissemination's advantage needs separate
+machines, where central's PE 0 processes 2(N−1) messages serially. We would
+expect the crossover at a few dozen machines, which is more than our 3
+laptops.
+
+**Where the library uses the barrier.** Only in `pgas_barrier_all`, which runs
+at init, at finalize, and wherever the application calls it. It is not on any
+hot path in our tests.
+
+### 27. P1: the first size measured (8 B) is always ~40 µs slow
+
+**What we saw.** Over 3 runs of `bench latency`, the median put latency was:
+
+| Size | 8 B | 64 B | 512 B | 4 KB | 32 KB | 256 KB | 1 MB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| µs | 140 | 97.7 | 98.0 | 98.6 | 102.7 | 151.6 | 366.5 |
+
+**Why 8 B is slow.** It is slower than 64 B in every run (122–140 µs), even
+with 50 warm-up round trips per size. It is the first size the loop measures,
+so this is a start-up effect (CPU frequency, caches, the receiving thread),
+not real behaviour.
+
+**What we did.** The slide's line chart starts at 64 B. Everything from 64 B
+to 32 KB is flat at about 98 µs, because the fixed per-message cost dominates;
+the bytes only start to matter above 32 KB.
+
+### 28. Scope trimmed to six demo steps and five measurements
+
+**What we did.** We kept only the demo steps 0 F1, 1 C1/C2, 2 C6 (lab4), 3 C8,
+4 C9 and 5 C10, plus the startup-error checks C12a–d, and only the
+experiments P1, P2, P7, P8 and P9.
+- Removed: tests/inventory.cpp (C3), tests/msgpass.cpp (C4), tests/errors.cpp
+  (C12 misuse codes), lab/lab5.conf (C11), the bench modes for P3–P6 and P10,
+  and their CSVs.
+- The library itself is unchanged. `compare_swap`, `put_nbi`, fences and the
+  ticket lock are still in the API, because the barrier, `clear_lock`, async
+  replication (P7) and the lock benchmark (P8) use them.
+- `make test`: 14/14 pass. `make bench` takes ~26 s. The new numbers match the
+  slide within noise (P2 20 / 77 / 96 / 157 µs; P8 at N = 6 1,142 vs 505
+  locks/s; P9 at N = 8 594 vs 569 µs).
+- README, IMPLEMENTATION, REPORT and PRESENTATION now describe only these.
+
+**Still open.** In lab4 the backup of partition 2 (PE 3) sits on the same
+laptop C as its primary, so pulling C's cable would lose that partition. Fix:
+move PE 3 to laptop B, or place backups by laptop.
+
+### 29. Guided demo scripts, one per laptop
+
+**What we did.** We added `scripts/demo_A.sh`, `demo_B.sh` and `demo_C.sh`,
+with shared logic in `demo_common.sh`. They run the same `labrun` commands as
+the README table, and add per-laptop notes on what to watch.
+
+**What we verified on loopback.** Each "watch here" line quotes real output:
+- C6: `removed PE mask 0x8` and `host of PE 3's partition is now PE 0`; the
+  longest stall was ~11 ms locally.
+- C8: `counter = 20000, expected 20000`. The killed coordinator's own
+  increments die with it, so the result is not 30,000. The view change takes
+  ~80 ms because of the random backoff.
+- C9: PE 0 promotes PE 2's backup, and PE 1 resends 1 request with the same
+  request id.
+- C10: PE 2 detects its own 6 s freeze, then gets `STALE_EPOCH`.
+
+**Startup check.** A laptop whose IP doesn't match its line refuses to start
+and lists its real addresses. For testing, `LAB=dir` points the scripts at
+another config folder.
+
 ### Checklist for the 3-laptop session
 
 1. Same commit on all three laptops, `brew install grpc pkg-config`, `make clean && make`.
-2. `ifconfig | grep "inet "` on each, then fix A, B and C in all four `lab/*.conf` files. C is a placeholder (.104).
+2. `ifconfig | grep "inet "` on each, then fix A, B and C in all three `lab/*.conf` files. C is a placeholder (.104).
 3. Allow the firewall and Local Network access for the terminal or VS Code (finding 11).
 4. Smoke test: `scripts/labrun lab/lab3.conf ./build/basics` on all three, within 30 s of each other.
-5. Then the C-case table in README.md, then the benchmarks into `results/lab/`.
+5. Then `scripts/demo_A.sh` / `demo_B.sh` / `demo_C.sh` (or the Step 0–5 table in README.md), then the benchmarks into `results/lab/`.
