@@ -84,6 +84,20 @@ say. Then all three press Enter together. `scripts/demo_X.sh 2` runs one
 step and `scripts/demo_X.sh all` runs them in order. Press `t` in the menu to
 turn on `PGAS_TRACE`.
 
+**Benchmarks on the three laptops.** Run `scripts/bench_A.sh`, `bench_B.sh` and
+`bench_C.sh`, one per laptop, and press Enter together once; every run after
+that starts by itself (about 5–10 minutes).
+- Each laptop records its CPU, macOS version and `ping` RTT to the other two in
+  `results/lab/env_<laptop>.txt`.
+- Then it runs P2 with roles: B runs the echo servers, C the relay server, A
+  the clients. After that come P1, P7, P8 (3 and 6 PEs) and P9 (3, 6 and 9 PEs).
+- Laptop A writes `results/lab/P*.csv`, in the same format as
+  `results/local/`. Every laptop keeps its logs in `results/lab/logs/`.
+- The demo scripts also save each step's output there
+  (`step<N>_<laptop>.log`).
+- Copy `results/lab/` from B and C to A, or commit it from each laptop: the file
+  names don't clash.
+
 The same steps by hand: below, `R` means `scripts/labrun`. Add `PGAS_TRACE=1` in front of any command
 to see each step explained.
 

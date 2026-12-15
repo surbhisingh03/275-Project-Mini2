@@ -100,10 +100,12 @@ run_step() {
     local trace=""
     [ "${TRACE:-0}" = 1 ] && trace="PGAS_TRACE=1 "
     echo
-    eval "$trace${STEP_CMD[$i]}"
+    mkdir -p results/lab/logs
+    local log="results/lab/logs/step${STEP_KEY[$i]}_$LAPTOP.log"
+    script -q "$log" /bin/bash -c "$trace${STEP_CMD[$i]}"    # keeps live output on screen, also saves it
     local rc=$?
     echo
-    echo "-- step finished (exit code $rc) --"
+    echo "-- step finished (exit code $rc), output saved in $log --"
 }
 
 menu() {

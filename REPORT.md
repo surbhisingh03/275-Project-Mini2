@@ -191,10 +191,46 @@ Nothing else: no OpenMPI.
 - `pgas_free` only frees the most recent block (stack order).
 - k = 2: if a primary and its backup fail *at the same time*, that partition
   is lost (`PGAS_ERR_PEER_DOWN`). One failure at a time is fine (C6, C8).
-- A removed PE cannot rejoin; restart the job.
+- A removed PE cannot rejoin, and no new PE can be added while the job runs
+  (see §8).
 - An even split (e.g. 2 against 2) stops both halves. That is safe, but
   unavailable.
 - No encryption or authentication.
+
+## 8. Future work
+
+**Adding a PE, or letting a removed one rejoin.** Today the group is fixed at
+startup, as in OpenSHMEM, UPC and Chapel, and views can only shrink. The
+pieces to grow the group already exist:
+
+1. **Spare slots.** The config lists more PEs than start. The majority is
+   still counted over the configured N, so quorum stays safe.
+2. **JOIN.** The new PE dials every live PE (the transport would accept late
+   connections) and sends `JOIN` to the coordinator.
+3. **A view change that adds a member.** The same PROPOSE / PROMISE / COMMIT
+   with `live | {new}` and a higher epoch.
+4. **State transfer before it serves.**
+   - Send the heap high-water mark and allocation hash, so that `pgas_malloc`
+     offsets match.
+   - Hand a rejoining PE its partition back with the existing `full_copy`
+     (`R_BEGIN` … `R_END`), then commit a view where it hosts the partition
+     again. Pending requests are rerouted by the existing resend logic, with
+     duplicate suppression by request id.
+   - Make the newcomer its predecessor's backup.
+
+Epoch fencing already prevents two PEs from serving the same partition during
+the hand-off. A zombie (C10) could restart with an empty heap and rejoin the
+same way. Estimated size: 300–400 lines in `member.cpp` and
+`transport_grpc.cpp`.
+
+**Laptop-aware backup placement.** The ring places each backup on the next
+PE, which may run on the same machine as its primary (`lab4`: PE 2 and PE 3
+both run on laptop C). Choosing the next PE *on a different host* would let
+the data survive the loss of a whole laptop.
+
+**Incremental re-replication.** `full_copy` sends the whole used heap to a new
+backup. Sending only the pages written since the last copy would make
+recovery fast for large heaps.
 
 ## References
 

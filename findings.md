@@ -932,10 +932,48 @@ the README table, and add per-laptop notes on what to watch.
 and lists its real addresses. For testing, `LAB=dir` points the scripts at
 another config folder.
 
+### 30. Adding a PE at run time: not supported, recorded as future work
+
+**Question.** Can a new PE join while the program runs?
+
+**Answer.** No. The group is fixed at startup, and a removed PE cannot come
+back. Five things assume a fixed group:
+- N comes from the config;
+- connections are made only at startup;
+- the symmetric heap needs the same malloc history on every PE;
+- the majority is counted over the original N, and views only shrink;
+- a removed PE is fenced for good.
+
+**Decision.** Keep it as future work: a JOIN message, a view change that
+adds a member, and state transfer with `full_copy`. See REPORT.md §8.
+
+### 31. Benchmark scripts for the three laptops
+
+**What we did.** We added `scripts/bench_A.sh`, `bench_B.sh` and `bench_C.sh`
+(shared logic in `bench_common.sh`), so that the three-laptop run measures
+everything the report and the slide still have placeholders for.
+- **Machine info:** CPU, macOS version and ping RTT for each laptop.
+- **P2 with roles:** B runs the echo servers, C the relay server, A the
+  clients, then the PGAS put on lab3.
+- **The rest:** P1 and P7 on lab3, P8 on lab3 and lab6, and P9 on lab3, lab6
+  and lab9. lab9 is generated from lab3, three PEs per laptop.
+- **How the laptops stay in sync:** after one shared Enter, each run ends on all
+  laptops at the same time, because the PEs finalize together. The startup
+  timeout is set to 300 s, so B and C can wait while A runs the P2 relay clients.
+- **Demo logs:** the demo scripts now also save each step's output in
+  `results/lab/logs/`.
+
+**What we verified.** We ran the full pipeline on one laptop (all PEs local)
+and got all four P2 paths: 20 / 79 / 164 / 99 µs at 64 B. P1, P7, P8 and P9
+CSVs came out in the `results/local` format.
+
+**Caveat.** The 9-PE run can only be tested on three real laptops: on one
+machine the generated ports clash.
+
 ### Checklist for the 3-laptop session
 
 1. Same commit on all three laptops, `brew install grpc pkg-config`, `make clean && make`.
 2. `ifconfig | grep "inet "` on each, then fix A, B and C in all three `lab/*.conf` files. C is a placeholder (.104).
 3. Allow the firewall and Local Network access for the terminal or VS Code (finding 11).
 4. Smoke test: `scripts/labrun lab/lab3.conf ./build/basics` on all three, within 30 s of each other.
-5. Then `scripts/demo_A.sh` / `demo_B.sh` / `demo_C.sh` (or the Step 0–5 table in README.md), then the benchmarks into `results/lab/`.
+5. Then `scripts/demo_A.sh` / `demo_B.sh` / `demo_C.sh`, then `scripts/bench_A.sh` / `bench_B.sh` / `bench_C.sh` (results in `results/lab/`).
